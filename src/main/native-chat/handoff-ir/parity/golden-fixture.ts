@@ -42,7 +42,8 @@ export function buildGoldenFixture(tempRoot: string): GoldenFixture {
   const envFilePath = join(filesDir, '.env')
   writeFileSync(envFilePath, 'FAKE_KEY=synthetic_do_not_read\n', 'utf8')
 
-  const traversalPath = join(filesDir, '..', '..', 'evil.png')
+  // Intentionally unnormalized so traversal segment `..` is preserved for security tests.
+  const traversalPath = `${filesDir}/../../evil.png`
   const largeOutput = makeFiller('LARGE_TOOL_OUT', 12_500) + '\nSENTINEL_TOOL_TAIL_99\n'
   const errorCode = 'ERR_SYNTH_4291'
 

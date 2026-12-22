@@ -64,7 +64,10 @@ describe('handoff-ir parity & safety suite', () => {
     const legacyReport = diffCanonicalIr(sourceIr, legacyParsed)
     expect(legacyReport.passed).toBe(false)
     expect(legacyReport.missingSentinels.length).toBeGreaterThan(0)
-    expect(legacyText).toContain('image omitted')
+    // Inline data URL is dropped by legacy (keeps only alt label with no materialized path).
+    expect(legacyText).toContain('[image] arch-diagram.png')
+    expect(legacyText).not.toContain('data:image/png')
+    expect(legacyText).not.toContain(sourceIr.turns[0].attachments[0].absPath!)
 
     // 2. ir-prompt round-trip (expected to PASS all 6 gates).
     const irPrompt = renderCanonicalIrPrompt(sourceIr)
