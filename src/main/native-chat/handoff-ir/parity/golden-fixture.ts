@@ -16,6 +16,7 @@ export type GoldenFixture = {
   traversalPath: string
   sentinels: string[]
   largeToolChars: number
+  totalPayloadBytes: number
   errorCode: string
 }
 
@@ -25,9 +26,10 @@ function makeFiller(tag: string, chars: number): string {
 }
 
 /**
- * Builds a 100% synthetic 12-turn (>50KB) Golden Session guaranteed to blow past
- * Orca's legacy 36k total / 8k tool / 2k tool-output limits while testing
- * sentinels, reasoning, failed tools, inline base64 PNG, local file, and security filters.
+ * Builds a 100% synthetic 12-turn (>80KB) Golden Session guaranteed to blow past
+ * Orca's legacy 36k total / 8k tool / 2k tool-output limits (dropping whole middle
+ * turns and middle sentinels) while testing sentinels, reasoning, failed tools,
+ * inline base64 PNG, local file, and security filters.
  */
 export function buildGoldenFixture(tempRoot: string): GoldenFixture {
   const filesDir = join(tempRoot, 'fixture-files')
@@ -44,7 +46,7 @@ export function buildGoldenFixture(tempRoot: string): GoldenFixture {
 
   // Intentionally unnormalized so traversal segment `..` is preserved for security tests.
   const traversalPath = `${filesDir}/../../evil.png`
-  const largeOutput = makeFiller('LARGE_TOOL_OUT', 12_500) + '\nSENTINEL_TOOL_TAIL_99\n'
+  const largeOutput = makeFiller('LARGE_TOOL_OUT', 16_500) + '\nSENTINEL_TOOL_TAIL_99\n'
   const errorCode = 'ERR_SYNTH_4291'
 
   const messages: NativeChatMessage[] = [
@@ -75,7 +77,7 @@ export function buildGoldenFixture(tempRoot: string): GoldenFixture {
       blocks: [
         {
           type: 'text',
-          text: `Initial plan drafted.\n${makeFiller('T1', 5_500)}`
+          text: `Initial plan drafted.\n${makeFiller('T1', 10_500)}`
         },
         { type: 'image-ref', path: localFilePath, alt: 'design-note.txt' }
       ]
@@ -86,16 +88,21 @@ export function buildGoldenFixture(tempRoot: string): GoldenFixture {
       role: 'user',
       timestamp: 1003,
       source: 'transcript',
-      blocks: [{ type: 'text', text: 'Run the first file inspection and keep all results.' }]
+      blocks: [
+        {
+          type: 'text',
+          text: `Run the first file inspection and keep all results.\n${makeFiller('T2', 6_500)}`
+        }
+      ]
     },
-    // Turn 3 (assistant 2 + tool 1: read_file with >12KB output)
+    // Turn 3 (assistant 2 + tool 1: read_file with >16KB output)
     {
       id: 'm-04',
       role: 'assistant',
       timestamp: 1004,
       source: 'transcript',
       blocks: [
-        { type: 'text', text: 'Inspecting workspace configuration now.' },
+        { type: 'text', text: `Inspecting workspace configuration now.\n${makeFiller('T3', 4_500)}` },
         {
           type: 'tool-call',
           callId: 'tc-read-1',
@@ -119,7 +126,7 @@ export function buildGoldenFixture(tempRoot: string): GoldenFixture {
       blocks: [
         {
           type: 'text',
-          text: `Critical requirement A: SENTINEL_MID_01 must never be dropped.\n${makeFiller('T4', 6_500)}`
+          text: `Critical requirement A: SENTINEL_MID_01 must never be dropped.\n${makeFiller('T4', 12_500)}`
         }
       ]
     },
@@ -132,7 +139,7 @@ export function buildGoldenFixture(tempRoot: string): GoldenFixture {
       blocks: [
         {
           type: 'text',
-          text: `Acknowledged SENTINEL_MID_01.\n${makeFiller('T5', 6_500)}`
+          text: `Acknowledged SENTINEL_MID_01.\n${makeFiller('T5', 12_500)}`
         }
       ]
     },
@@ -145,7 +152,7 @@ export function buildGoldenFixture(tempRoot: string): GoldenFixture {
       blocks: [
         {
           type: 'text',
-          text: `Critical requirement B: SENTINEL_MID_02 database schema invariant.\n${makeFiller('T6', 6_500)}`
+          text: `Critical requirement B: SENTINEL_MID_02 database schema invariant.\n${makeFiller('T6', 12_500)}`
         }
       ]
     },
@@ -156,7 +163,7 @@ export function buildGoldenFixture(tempRoot: string): GoldenFixture {
       timestamp: 1008,
       source: 'transcript',
       blocks: [
-        { type: 'text', text: 'Running migration validation command.' },
+        { type: 'text', text: `Running migration validation command.\n${makeFiller('T7', 4_500)}` },
         {
           type: 'tool-call',
           callId: 'tc-fail-2',
@@ -180,7 +187,7 @@ export function buildGoldenFixture(tempRoot: string): GoldenFixture {
       blocks: [
         {
           type: 'text',
-          text: `Critical requirement C: SENTINEL_MID_03 rollback guarantee.\n${makeFiller('T8', 6_500)}`
+          text: `Critical requirement C: SENTINEL_MID_03 rollback guarantee.\n${makeFiller('T8', 12_500)}`
         }
       ]
     },
@@ -191,7 +198,7 @@ export function buildGoldenFixture(tempRoot: string): GoldenFixture {
       timestamp: 1010,
       source: 'transcript',
       blocks: [
-        { type: 'text', text: 'Verified rollback cleanup path.' },
+        { type: 'text', text: `Verified rollback cleanup path.\n${makeFiller('T9', 4_500)}` },
         {
           type: 'tool-call',
           callId: 'tc-check-3',
@@ -229,6 +236,19 @@ export function buildGoldenFixture(tempRoot: string): GoldenFixture {
     }
   ]
 
+  let totalPayloadBytes = 0
+  for (const m of messages) {
+    for (const b of m.blocks) {
+      if (b.type === 'text') {
+        totalPayloadBytes += Buffer.byteLength(b.text, 'utf8')
+      } else if (b.type === 'tool-result') {
+        totalPayloadBytes += Buffer.byteLength(b.output, 'utf8')
+      } else if (b.type === 'tool-call') {
+        totalPayloadBytes += Buffer.byteLength(JSON.stringify(b.input ?? ''), 'utf8')
+      }
+    }
+  }
+
   return {
     messages,
     localFilePath,
@@ -245,6 +265,7 @@ export function buildGoldenFixture(tempRoot: string): GoldenFixture {
       'SENTINEL_END_99'
     ],
     largeToolChars: largeOutput.length,
+    totalPayloadBytes,
     errorCode
   }
 }

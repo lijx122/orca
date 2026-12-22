@@ -10,6 +10,7 @@ on:
       - 'src/main/native-chat/handoff-ir/**'
       - 'src/main/native-chat/agent-session-journal/journal-reads.ts'
       - 'src/main/native-chat/agent-session-journal/journal-sql-continuation-context.ts'
+      - 'src/main/native-chat/agent-session-wire/host/structured-agent-session-host-types.ts'
       - 'src/main/native-chat/agent-session-wire/operations/structured-agent-session-provider-handoff.ts'
       - 'src/main/native-chat/agent-session-wire/delivery/structured-agent-session-handover.ts'
   workflow_dispatch:
@@ -28,7 +29,7 @@ concurrency:
 
 jobs:
   handoff-ir-tests:
-    name: Handoff IR & Parity Tests
+    name: Handoff IR, Parity & Runtime Seam Tests
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -44,14 +45,24 @@ jobs:
       - name: Build workspace packages
         run: pnpm run build:packages
 
-      - name: Run targeted handoff, continuation, and parity tests
+      - name: Run targeted handoff, continuation, parity, and runtime seam tests
         run: >-
           pnpm exec vitest run --config config/vitest.config.ts
           src/main/native-chat/agent-session-wire/operations/structured-agent-session-provider-handoff.test.ts
           src/main/native-chat/agent-session-journal/journal-sql-continuation-context.test.ts
           src/shared/native-chat/transcript/agent-session-handoff-state.test.ts
           src/main/native-chat/handoff-ir/parity/handoff-parity.test.ts
+          src/main/native-chat/handoff-ir/runtime-bridge.test.ts
+          src/main/native-chat/agent-session-wire/host/testing/structured-agent-session-switch-handover.test.ts
 
       - name: Build standalone web client (smoke)
         if: github.event_name != 'workflow_dispatch' || inputs.build_web
         run: pnpm run build:web
+
+      - name: Upload standalone web client artifact
+        if: github.event_name != 'workflow_dispatch' || inputs.build_web
+        uses: actions/upload-artifact@v4
+        with:
+          name: orca-fork-web-client
+          path: out/web
+          retention-days: 7

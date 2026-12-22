@@ -255,6 +255,66 @@ export async function hasProviderHandoffBeenConsumed(
   return context.handoffAlreadyConsumed === true
 }
 
+/** Builds the lossless Canonical IR and optional state header for non-legacy handoff modes. */
+export async function buildStructuredAgentSessionProviderHandoffIr(
+  journal: Pick<AgentSessionJournal, 'reads'>,
+  currentClientMessageId: string,
+  currentFence: number
+): Promise<{
+  ir: ReturnType<typeof buildCanonicalIrFromMessages>
+  stateHeader: string
+} | null> {
+  const fullContext = await journal.reads.continuationContext({
+    beforeFence: currentFence + 1,
+    excludeSubmission: currentClientMessageId,
+    fullExport: true
+  })
+  if (fullContext.items.length === 0) {
+    return null
+  }
+  const currentItemId = agentJournalSubmissionKey(currentClientMessageId)
+  const priorItems = fullContext.items.filter(
+    (item) =>
+      item.itemId !== currentItemId &&
+      !(
+        item.body.kind === 'status' &&
+        (item.body.presentation === AGENT_SESSION_HARNESS_SWITCHED_PRESENTATION ||
+          item.body.presentation === AGENT_SESSION_MODEL_SWITCHED_PRESENTATION)
+      )
+  )
+  if (priorItems.length === 0) {
+    return null
+  }
+  const priorSubmissions = fullContext.submissions.filter(
+    (submission) => submission.clientMessageId !== currentClientMessageId
+  )
+  const messages = projectStructuredAgentSessionMessages(
+    priorItems,
+    [],
+    priorSubmissions,
+    projectSavedChatContextItems
+  )
+  const goalSource = await journal.reads.threadGoalSource()
+  const goalId = goalSource.row?.identity
+  const goalProvider =
+    goalId?.provider === 'legacy'
+      ? goalId.agent
+      : goalId && goalId.provider !== 'orca'
+        ? goalId.provider
+        : null
+  const stateHeader = formatAgentSessionHandoffState({
+    goal: goalSource.goal,
+    goalProvider,
+    messages
+  })
+  const ir = buildCanonicalIrFromMessages(messages, {
+    sourceProvider: 'orca',
+    sessionId: currentClientMessageId,
+    sourceFormat: 'orca-journal-full'
+  })
+  return { ir, stateHeader }
+}
+
 /** Builds a budgeted prior-conversation excerpt for the first ordinary turn after a harness switch. */
 export async function buildStructuredAgentSessionProviderHandoffText(
   journal: Pick<AgentSessionJournal, 'reads'>,
@@ -262,56 +322,16 @@ export async function buildStructuredAgentSessionProviderHandoffText(
   currentFence: number
 ): Promise<string | null> {
   if (resolveOrcaHandoffMode() !== 'legacy') {
-    const fullContext = await journal.reads.continuationContext({
-      beforeFence: currentFence + 1,
-      excludeSubmission: currentClientMessageId,
-      fullExport: true
-    })
-    if (fullContext.items.length === 0) {
+    const exported = await buildStructuredAgentSessionProviderHandoffIr(
+      journal,
+      currentClientMessageId,
+      currentFence
+    )
+    if (!exported) {
       return null
     }
-    const currentItemId = agentJournalSubmissionKey(currentClientMessageId)
-    const priorItems = fullContext.items.filter(
-      (item) =>
-        item.itemId !== currentItemId &&
-        !(
-          item.body.kind === 'status' &&
-          (item.body.presentation === AGENT_SESSION_HARNESS_SWITCHED_PRESENTATION ||
-            item.body.presentation === AGENT_SESSION_MODEL_SWITCHED_PRESENTATION)
-        )
-    )
-    if (priorItems.length === 0) {
-      return null
-    }
-    const priorSubmissions = fullContext.submissions.filter(
-      (submission) => submission.clientMessageId !== currentClientMessageId
-    )
-    const messages = projectStructuredAgentSessionMessages(
-      priorItems,
-      [],
-      priorSubmissions,
-      projectSavedChatContextItems
-    )
-    const goalSource = await journal.reads.threadGoalSource()
-    const goalId = goalSource.row?.identity
-    const goalProvider =
-      goalId?.provider === 'legacy'
-        ? goalId.agent
-        : goalId && goalId.provider !== 'orca'
-          ? goalId.provider
-          : null
-    const stateHeader = formatAgentSessionHandoffState({
-      goal: goalSource.goal,
-      goalProvider,
-      messages
-    })
-    const ir = buildCanonicalIrFromMessages(messages, {
-      sourceProvider: 'orca',
-      sessionId: currentClientMessageId,
-      sourceFormat: 'orca-journal-full'
-    })
-    return renderCanonicalIrPrompt(ir, {
-      stateHeader: stateHeader || undefined
+    return renderCanonicalIrPrompt(exported.ir, {
+      stateHeader: exported.stateHeader || undefined
     }).text
   }
   const context = await journal.reads.continuationContext({

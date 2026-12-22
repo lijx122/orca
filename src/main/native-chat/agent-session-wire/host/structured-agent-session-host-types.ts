@@ -395,6 +395,18 @@ export type AgentSessionHandoverContext = StructuredAgentSessionCommandHandoverC
   turnContext?: StructuredAgentSessionTurnContext | undefined
   /** Clears record.providerHandoff once the new harness accepts a turn carrying its context. */
   clearProviderHandoff?: () => Promise<void>
+  /** Optional probe verifying a materialized native handoff session before binding resume. */
+  verifyNativeProviderHandoff?: (result: {
+    provider: string
+    sessionId: string
+    filePath: string
+  }) => boolean | Promise<boolean>
+  /** Optional hook binding a materialized native handoff session handle to the target adapter resume. */
+  applyNativeProviderHandoff?: (handle: {
+    agent: string
+    nativeSessionId: string
+    filePath: string
+  }) => boolean | void | Promise<boolean | void>
   /** Told once, as a picked message is first handed over: its one admission notice. */
   onMessageAdmitted?: (message: AdmittedMessage) => void
   /** Snapshots the workspace before a new top-level turn starts so rewind can restore files. */

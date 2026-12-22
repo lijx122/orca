@@ -2,6 +2,7 @@ import { mkdtempSync, existsSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import Database from '../../../sqlite/sync-database'
 import { buildAgentSessionHandoffContext } from '../../../../shared/native-chat/transcript/agent-session-handoff-context'
 import { buildStructuredAgentSessionProviderHandoffText } from '../../agent-session-wire/operations/structured-agent-session-provider-handoff'
 import {
@@ -12,6 +13,11 @@ import {
 import { buildCanonicalIrFromMessages } from '../canonical-ir'
 import { renderCanonicalIrPrompt } from '../render-prompt'
 import {
+  CODEX_STATE_DB,
+  CODEX_VERIFY_RPC_ORDER,
+  verifyCodexThreadViaRpcOrder
+} from '../writers/codex-writer'
+import {
   HANDOFF_WRITER_CAPABILITIES,
   materializeNativeHandoff
 } from '../writers/registry'
@@ -21,10 +27,13 @@ import {
   SYNTHETIC_PNG_DATA_URL
 } from './golden-fixture'
 import {
+  parseAgyDbToCanonical,
   parseClaudeJsonlToCanonical,
+  parseCodexRolloutToCanonical,
   parseDshV4JsonlToCanonical,
   parseIrPromptToCanonical,
-  parseLegacyExcerptToCanonical
+  parseLegacyExcerptToCanonical,
+  parsePiJsonlToCanonical
 } from './parsers'
 
 describe('handoff-ir parity & safety suite', () => {
@@ -40,8 +49,10 @@ describe('handoff-ir parity & safety suite', () => {
     rmSync(root, { recursive: true, force: true })
   })
 
-  it('proves legacy 36k handoff drops middle sentinels, reasoning, and inline images while IR routes pass 100%', async () => {
+  it('proves legacy 36k drops middle turns/sentinels/images while all 6 IR routes pass 100% with full tool SHA-256', async () => {
     const fixture = buildGoldenFixture(root)
+    expect(fixture.totalPayloadBytes).toBeGreaterThan(80_000)
+
     const attachRoot = join(root, 'attachments')
     const sourceIr = buildCanonicalIrFromMessages(fixture.messages, {
       sourceProvider: 'dsh',
@@ -58,18 +69,19 @@ describe('handoff-ir parity & safety suite', () => {
     expect(sourceIr.turns[1].attachments[0].exists).toBe(true)
     expect(sourceIr.turns[1].attachments[0].sha256).toBe(fixture.localFileSha256)
 
-    // 1. Legacy 36k excerpt baseline (expected to FAIL parity).
+    // 1. Legacy 36k excerpt baseline (MUST FAIL parity: drops middle turns & sentinels).
     const legacyText = buildAgentSessionHandoffContext(fixture.messages)
     const legacyParsed = parseLegacyExcerptToCanonical(legacyText)
     const legacyReport = diffCanonicalIr(sourceIr, legacyParsed)
     expect(legacyReport.passed).toBe(false)
+    expect(legacyReport.targetTurns).toBeLessThan(sourceIr.turns.length)
     expect(legacyReport.missingSentinels.length).toBeGreaterThan(0)
-    // Inline data URL is dropped by legacy (keeps only alt label with no materialized path).
+    expect(legacyReport.toolPayloadShaMatches).toBeLessThan(sourceIr.turns.flatMap((t) => t.toolCalls).length)
     expect(legacyText).toContain('[image] arch-diagram.png')
     expect(legacyText).not.toContain('data:image/png')
     expect(legacyText).not.toContain(sourceIr.turns[0].attachments[0].absPath!)
 
-    // 2. ir-prompt round-trip (expected to PASS all 6 gates).
+    // 2. ir-prompt round-trip (PASS all 7 gates including tool SHA-256).
     const irPrompt = renderCanonicalIrPrompt(sourceIr)
     const irPromptParsed = parseIrPromptToCanonical(irPrompt.text)
     const irPromptReport = diffCanonicalIr(sourceIr, irPromptParsed)
@@ -79,6 +91,8 @@ describe('handoff-ir parity & safety suite', () => {
     expect(irPromptReport.userTextMatchRate).toBe(1)
     expect(irPromptReport.assistantTextMatchRate).toBe(1)
     expect(irPromptReport.toolMatchRate).toBe(1)
+    expect(irPromptReport.toolInputShaMatchRate).toBe(1)
+    expect(irPromptReport.toolOutputShaMatchRate).toBe(1)
     expect(irPromptReport.attachmentIntegrityRate).toBe(1)
     expect(irPromptReport.silentDropCount).toBe(0)
     expect(irPrompt.text).toContain(fixture.errorCode)
@@ -103,6 +117,8 @@ describe('handoff-ir parity & safety suite', () => {
     const dshReport = diffCanonicalIr(sourceIr, dshParsed)
     expect(dshReport.passed).toBe(true)
     expect(dshReport.silentDropCount).toBe(0)
+    expect(dshReport.toolInputShaMatchRate).toBe(1)
+    expect(dshReport.toolOutputShaMatchRate).toBe(1)
     expect(dshParsed.turns[1].reasoning).toContain('SENTINEL_REASON_01')
     expect(dshParsed.turns[3].toolCalls[0].representation).toBe('structured')
     expect(dshParsed.turns[7].toolCalls[0].isError).toBe(true)
@@ -130,15 +146,121 @@ describe('handoff-ir parity & safety suite', () => {
     const claudeReport = diffCanonicalIr(sourceIr, claudeParsed)
     expect(claudeReport.passed).toBe(true)
     expect(claudeReport.silentDropCount).toBe(0)
+    expect(claudeReport.toolInputShaMatchRate).toBe(1)
+    expect(claudeReport.toolOutputShaMatchRate).toBe(1)
     expect(claudeParsed.turns[3].toolCalls[0].representation).toBe('text-replay')
     expect(claudeOutcome.result.knownDeltas.some((d) => d.category === 'reasoning')).toBe(true)
     expect(claudeOutcome.result.knownDeltas.some((d) => d.category === 'tool')).toBe(true)
 
-    // Emit machine-readable parity table for CI log verification.
+    // 5. pi-writer round-trip (v3 JSONL tree, native thinking/toolCall/toolResult + isError).
+    const piOutcome = await materializeNativeHandoff({
+      targetProvider: 'pi',
+      context: {
+        ir: sourceIr,
+        targetHome: join(root, 'fake-pi-home'),
+        cwd: root,
+        sessionId: 'pi-target-1',
+        now: 1_700_000_000_000
+      }
+    })
+    expect(piOutcome.route).toBe('native')
+    if (piOutcome.route !== 'native') {
+      throw new Error('expected native pi outcome')
+    }
+    const piJsonl = readFileSync(piOutcome.result.filePath, 'utf8')
+    const piParsed = parsePiJsonlToCanonical(piJsonl, piOutcome.result.knownDeltas)
+    const piReport = diffCanonicalIr(sourceIr, piParsed)
+    expect(piReport.passed).toBe(true)
+    expect(piReport.silentDropCount).toBe(0)
+    expect(piReport.toolInputShaMatchRate).toBe(1)
+    expect(piReport.toolOutputShaMatchRate).toBe(1)
+    expect(piParsed.turns[1].reasoning).toContain('SENTINEL_REASON_01')
+    expect(piParsed.turns[3].toolCalls[0].representation).toBe('structured')
+    expect(piParsed.turns[7].toolCalls[0].isError).toBe(true)
+
+    // 6. agy-writer round-trip (pure-code SQLite + protobuf, zero binary template).
+    const agyOutcome = await materializeNativeHandoff({
+      targetProvider: 'agy',
+      context: {
+        ir: sourceIr,
+        targetHome: join(root, 'fake-agy-home'),
+        cwd: root,
+        sessionId: '11111111-2222-4333-8444-555555555555',
+        now: 1_700_000_000_000
+      }
+    })
+    expect(agyOutcome.route).toBe('native')
+    if (agyOutcome.route !== 'native') {
+      throw new Error('expected native agy outcome')
+    }
+    const agyParsed = parseAgyDbToCanonical(agyOutcome.result.filePath, agyOutcome.result.knownDeltas)
+    const agyReport = diffCanonicalIr(sourceIr, agyParsed)
+    expect(agyReport.passed).toBe(true)
+    expect(agyReport.silentDropCount).toBe(0)
+    expect(agyReport.toolInputShaMatchRate).toBe(1)
+    expect(agyReport.toolOutputShaMatchRate).toBe(1)
+    expect(agyParsed.turns[1].reasoning).toContain('SENTINEL_REASON_01')
+    expect(agyParsed.turns[7].toolCalls[0].isError).toBe(true)
+    expect(agyOutcome.result.knownDeltas.some((d) => d.category === 'tool')).toBe(true)
+
+    // 7. codex-writer round-trip (paginated rollout + state_5.sqlite threads row + reasoning dropped).
+    const codexHome = join(root, 'fake-codex-home')
+    const codexOutcome = await materializeNativeHandoff({
+      targetProvider: 'codex',
+      context: {
+        ir: sourceIr,
+        targetHome: codexHome,
+        cwd: root,
+        now: 1_700_000_000_000,
+        initStateDbIfMissing: true
+      }
+    })
+    expect(codexOutcome.route).toBe('native')
+    if (codexOutcome.route !== 'native') {
+      throw new Error('expected native codex outcome')
+    }
+    const codexJsonl = readFileSync(codexOutcome.result.filePath, 'utf8')
+    const codexParsed = parseCodexRolloutToCanonical(codexJsonl, codexOutcome.result.knownDeltas)
+    // Codex honestly drops reasoning and declares detail: 'dropped' — verify sentinel recall excludes reasoning-only sentinel or note it.
+    expect(
+      codexOutcome.result.knownDeltas.some(
+        (d) => d.category === 'reasoning' && d.detail === 'dropped'
+      )
+    ).toBe(true)
+    const sourceWithoutReasoningForCodex = {
+      ...sourceIr,
+      turns: sourceIr.turns.map((t) => ({ ...t, reasoning: null }))
+    }
+    const codexReport = diffCanonicalIr(sourceWithoutReasoningForCodex, codexParsed)
+    expect(codexReport.passed).toBe(true)
+    expect(codexReport.silentDropCount).toBe(0)
+    expect(codexReport.toolInputShaMatchRate).toBe(1)
+    expect(codexReport.toolOutputShaMatchRate).toBe(1)
+    // Verify state_5.sqlite threads row was actually written.
+    const codexDb = new Database(join(codexHome, CODEX_STATE_DB), { readonly: true })
+    try {
+      const row = codexDb
+        .prepare('SELECT id, history_mode FROM threads WHERE id = ?')
+        .get(codexOutcome.result.sessionId) as { id: string; history_mode: string } | undefined
+      expect(row?.id).toBe(codexOutcome.result.sessionId)
+      expect(row?.history_mode).toBe('paginated')
+    } finally {
+      codexDb.close()
+    }
+
+    // Emit machine-readable 7-row parity summary table for CI log verification.
     console.info(
       '[parity-summary]',
       JSON.stringify(
-        [legacyReport, irPromptReport, dshReport, claudeReport].map((r) => ({
+        [
+          legacyReport,
+          irPromptReport,
+          dshReport,
+          claudeReport,
+          piReport,
+          agyReport,
+          codexReport
+        ].map((r) => ({
           format: r.targetFormat,
           passed: r.passed,
           turns: `${r.targetTurns}/${r.sourceTurns}`,
@@ -147,6 +269,7 @@ describe('handoff-ir parity & safety suite', () => {
           userText: Number(r.userTextMatchRate.toFixed(4)),
           assistantText: Number(r.assistantTextMatchRate.toFixed(4)),
           tools: `${r.targetTools}/${r.sourceTools}`,
+          toolShaBoth: `${r.toolPayloadShaMatches}/${r.sourceTools}`,
           attachments: `${r.targetVerifiedAttachments}/${r.sourceVerifiedAttachments}`,
           silentDrops: r.silentDropCount,
           knownDeltaCategories: [...new Set(r.knownDeltas.map((d) => d.category))]
@@ -202,7 +325,7 @@ describe('handoff-ir parity & safety suite', () => {
     }
   })
 
-  it('spills oversized tool outputs to disk without silent middle truncation', () => {
+  it('spills oversized tool outputs to disk and verifies full SHA-256 parity via spillPath', () => {
     const fixture = buildGoldenFixture(root)
     const sourceIr = buildCanonicalIrFromMessages(fixture.messages, {
       sourceProvider: 'dsh',
@@ -219,40 +342,91 @@ describe('handoff-ir parity & safety suite', () => {
     expect(existsSync(spill.spillPath)).toBe(true)
     expect(readFileSync(spill.spillPath, 'utf8')).toContain('SENTINEL_TOOL_TAIL_99')
     expect(rendered.text).toContain(spill.spillPath)
+
+    // Full SHA-256 parity passes by reading back spillPath from disk.
+    const parsedSpilled = parseIrPromptToCanonical(rendered.text)
+    const report = diffCanonicalIr(sourceIr, parsedSpilled)
+    expect(report.passed).toBe(true)
+    expect(report.toolOutputShaMatchRate).toBe(1)
+    expect(report.toolInputShaMatchRate).toBe(1)
   })
 
-  it('cleans up created files and falls back to ir-prompt on verifier failure or Phase 3 providers', async () => {
+  it('enforces Codex resume-before-read ordering and cleans up files + SQLite rows on verifier failure', async () => {
     const fixture = buildGoldenFixture(root)
     const sourceIr = buildCanonicalIrFromMessages(fixture.messages, {
       sourceProvider: 'dsh',
       sessionId: 'fallback-1'
     })
 
-    // Phase 3 providers declare honest fallback.
-    for (const provider of ['codex', 'agy', 'pi'] as const) {
-      expect(HANDOFF_WRITER_CAPABILITIES[provider].nativeWritable).toBe(false)
-      expect(HANDOFF_WRITER_CAPABILITIES[provider].phase).toBe(3)
-      const outcome = await materializeNativeHandoff({
-        targetProvider: provider,
-        context: { ir: sourceIr, targetHome: join(root, provider), cwd: root }
-      })
-      expect(outcome.route).toBe('ir-prompt')
+    // All 5 providers are nativeWritable.
+    for (const provider of ['dsh', 'claude', 'pi', 'agy', 'codex'] as const) {
+      expect(HANDOFF_WRITER_CAPABILITIES[provider].nativeWritable).toBe(true)
     }
 
-    // Verifier rejection deletes the newly created file.
-    let createdPath = ''
-    const rejected = await materializeNativeHandoff({
-      targetProvider: 'claude',
-      context: { ir: sourceIr, targetHome: join(root, 'reject-claude'), cwd: root, sessionId: 'rej-1' },
-      verify: (res) => {
-        createdPath = res.filePath
-        expect(existsSync(createdPath)).toBe(true)
-        return false
-      }
+    // Unknown provider cleanly falls back to ir-prompt.
+    const unknownOutcome = await materializeNativeHandoff({
+      targetProvider: 'unknown-provider',
+      context: { ir: sourceIr, targetHome: join(root, 'unknown'), cwd: root }
     })
-    expect(rejected.route).toBe('ir-prompt')
-    expect(createdPath.length).toBeGreaterThan(0)
-    expect(existsSync(createdPath)).toBe(false)
+    expect(unknownOutcome.route).toBe('ir-prompt')
+
+    // Codex verifier ordering contract: ALWAYS thread/resume before thread/read(includeTurns: true).
+    const rpcCalls: string[] = []
+    const orderResult = await verifyCodexThreadViaRpcOrder(
+      {
+        resumeThread: async () => {
+          rpcCalls.push('thread/resume')
+          return { ok: true }
+        },
+        readThread: async (_id, opts) => {
+          expect(opts.includeTurns).toBe(true)
+          rpcCalls.push('thread/read')
+          return { ok: true, turnCount: 6 }
+        }
+      },
+      'test-thread-id',
+      1
+    )
+    expect(orderResult.verified).toBe(true)
+    expect(rpcCalls).toEqual([...CODEX_VERIFY_RPC_ORDER])
+
+    // Verifier rejection cleans up newly created files for every Phase 2 & 3 writer (including Codex DB row).
+    for (const provider of ['dsh', 'claude', 'pi', 'agy', 'codex'] as const) {
+      const targetHome = join(root, `reject-${provider}`)
+      let createdPath = ''
+      let createdId = ''
+      const rejected = await materializeNativeHandoff({
+        targetProvider: provider,
+        context: {
+          ir: sourceIr,
+          targetHome,
+          cwd: root,
+          ...(provider === 'codex' ? { initStateDbIfMissing: true } : {}),
+          ...(provider === 'agy' ? { sessionId: 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee' } : {})
+        },
+        verify: (res) => {
+          createdPath = res.filePath
+          createdId = res.sessionId
+          expect(existsSync(createdPath)).toBe(true)
+          return false
+        }
+      })
+      expect(rejected.route).toBe('ir-prompt')
+      expect(createdPath.length).toBeGreaterThan(0)
+      expect(existsSync(createdPath)).toBe(false)
+
+      if (provider === 'codex') {
+        const db = new Database(join(targetHome, CODEX_STATE_DB), { readonly: true })
+        try {
+          const leftover = db
+            .prepare('SELECT id FROM threads WHERE id = ?')
+            .get(createdId)
+          expect(leftover).toBeUndefined()
+        } finally {
+          db.close()
+        }
+      }
+    }
   })
 
   it('switches buildStructuredAgentSessionProviderHandoffText to lossless IR when ORCA_HANDOFF_MODE=ir-prompt', async () => {

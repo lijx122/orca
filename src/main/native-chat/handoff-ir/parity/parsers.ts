@@ -1,3 +1,4 @@
+import Database from '../../../sqlite/sync-database'
 import {
   HANDOFF_IR_SCHEMA,
   type CanonicalAttachment,
@@ -11,10 +12,23 @@ import {
   HANDOFF_IR_PROMPT_START
 } from '../render-prompt'
 import {
+  AGY_REPLAY_ATTACHMENT_PREFIX,
+  AGY_REPLAY_TOOL_PREFIX,
+  AGY_STEP_TYPE,
+  decodeAgyAssistantPayload,
+  decodeAgyUserPayload
+} from '../writers/agy-writer'
+import {
   CLAUDE_REPLAY_ATTACHMENT_PREFIX,
   CLAUDE_REPLAY_REASONING_PREFIX,
   CLAUDE_REPLAY_TOOL_PREFIX
 } from '../writers/claude-writer'
+import {
+  CODEX_HISTORY_MODE,
+  CODEX_REPLAY_ATTACHMENT_PREFIX,
+  CODEX_REPLAY_TOOL_PREFIX
+} from '../writers/codex-writer'
+import { PI_REPLAY_ATTACHMENT_PREFIX } from '../writers/pi-writer'
 
 function unescapeBlockContent(value: string): string {
   return value.replaceAll('<<<\\END_', '<<<END_').replaceAll('<<<\\ORCA_HANDOFF_IR_', '<<<ORCA_HANDOFF_IR_')
@@ -446,6 +460,333 @@ export function parseLegacyExcerptToCanonical(text: string): CanonicalHandoffIr 
       provider: 'legacy-excerpt',
       sessionId: 'legacy',
       format: 'legacy-36k-text'
+    },
+    turns,
+    knownDeltas
+  }
+}
+
+/** Parses a Pi v3 JSONL tree back into `orca.handoff.parity-ir/1` along the active leaf chain. */
+export function parsePiJsonlToCanonical(
+  jsonl: string,
+  knownDeltas: KnownDelta[] = []
+): CanonicalHandoffIr {
+  type PiEntry = {
+    type: string
+    id?: string
+    parentId?: string | null
+    message?: {
+      role?: string
+      content?: Record<string, unknown>[] | string
+      toolCallId?: string
+      toolName?: string
+      isError?: boolean
+    }
+  }
+  const rows = jsonl
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
+    .map((line) => JSON.parse(line) as PiEntry)
+
+  const header =
+    rows[0]?.type === 'session' ? (rows[0] as unknown as { id?: string; version?: number }) : undefined
+  const entries = header ? rows.slice(1) : rows
+
+  const byId = new Map<string, PiEntry>()
+  const referencedParents = new Set<string>()
+  for (const e of entries) {
+    if (e.id) {
+      byId.set(e.id, e)
+    }
+    if (e.parentId) {
+      referencedParents.add(e.parentId)
+    }
+  }
+  const leaf = entries.findLast((e) => e.id && !referencedParents.has(e.id)) ?? entries.at(-1)
+  const chain: PiEntry[] = []
+  const seen = new Set<string>()
+  let cursor = leaf
+  while (cursor && cursor.id && !seen.has(cursor.id)) {
+    seen.add(cursor.id)
+    chain.push(cursor)
+    cursor = cursor.parentId ? byId.get(cursor.parentId) : undefined
+  }
+  chain.reverse()
+
+  const turns: CanonicalTurn[] = []
+  const pendingTools = new Map<string, CanonicalToolCall>()
+
+  for (const entry of chain) {
+    if (entry.type !== 'message' || !entry.message) {
+      continue
+    }
+    const msg = entry.message
+    const blocks =
+      typeof msg.content === 'string'
+        ? [{ type: 'text', text: msg.content }]
+        : Array.isArray(msg.content)
+          ? msg.content
+          : []
+
+    if (msg.role === 'user') {
+      const textParts: string[] = []
+      const attachments: CanonicalAttachment[] = []
+      for (const block of blocks) {
+        if (block.type === 'text' && typeof block.text === 'string') {
+          if (block.text.startsWith(`${PI_REPLAY_ATTACHMENT_PREFIX} `)) {
+            attachments.push(
+              JSON.parse(
+                block.text.slice(PI_REPLAY_ATTACHMENT_PREFIX.length + 1)
+              ) as CanonicalAttachment
+            )
+          } else {
+            textParts.push(block.text)
+          }
+        }
+      }
+      turns.push({
+        index: turns.length,
+        role: 'user',
+        text: textParts.join('\n\n'),
+        reasoning: null,
+        toolCalls: [],
+        attachments
+      })
+    } else if (msg.role === 'assistant') {
+      const textParts: string[] = []
+      const thinkingParts: string[] = []
+      const toolCalls: CanonicalToolCall[] = []
+      const attachments: CanonicalAttachment[] = []
+      for (const block of blocks) {
+        if (block.type === 'text' && typeof block.text === 'string') {
+          if (block.text.startsWith(`${PI_REPLAY_ATTACHMENT_PREFIX} `)) {
+            attachments.push(
+              JSON.parse(
+                block.text.slice(PI_REPLAY_ATTACHMENT_PREFIX.length + 1)
+              ) as CanonicalAttachment
+            )
+          } else {
+            textParts.push(block.text)
+          }
+        } else if (block.type === 'thinking' && typeof block.thinking === 'string') {
+          thinkingParts.push(block.thinking)
+        } else if (block.type === 'toolCall') {
+          const callId = String(block.id ?? `call_${pendingTools.size + 1}`)
+          const rawArgs = block.arguments
+          let input: string
+          if (
+            rawArgs &&
+            typeof rawArgs === 'object' &&
+            !Array.isArray(rawArgs) &&
+            Object.keys(rawArgs).length === 1 &&
+            typeof (rawArgs as Record<string, unknown>)._raw === 'string'
+          ) {
+            input = String((rawArgs as Record<string, unknown>)._raw)
+          } else {
+            input = typeof rawArgs === 'string' ? rawArgs : JSON.stringify(rawArgs ?? {})
+          }
+          const call: CanonicalToolCall = {
+            callId,
+            name: String(block.name ?? 'unknown_tool'),
+            input,
+            output: '',
+            isError: false,
+            representation: 'structured'
+          }
+          toolCalls.push(call)
+          pendingTools.set(callId, call)
+        }
+      }
+      turns.push({
+        index: turns.length,
+        role: 'assistant',
+        text: textParts.join('\n\n'),
+        reasoning: thinkingParts.length > 0 ? thinkingParts.join('\n') : null,
+        toolCalls,
+        attachments
+      })
+    } else if (msg.role === 'toolResult') {
+      const target = msg.toolCallId ? pendingTools.get(msg.toolCallId) : undefined
+      if (target) {
+        const text = blocks
+          .filter(
+            (b): b is { type: 'text'; text: string } =>
+              b.type === 'text' && typeof b.text === 'string'
+          )
+          .map((b) => b.text)
+          .join('\n')
+        target.output = text
+        target.isError = msg.isError === true
+      }
+    }
+  }
+
+  return {
+    schema: HANDOFF_IR_SCHEMA,
+    source: {
+      provider: 'pi',
+      sessionId: header?.id ?? 'unknown',
+      format: 'pi-v3-jsonl'
+    },
+    turns,
+    knownDeltas
+  }
+}
+
+/** Parses a synthetic/native AGY conversation SQLite DB back into `orca.handoff.parity-ir/1`. */
+export function parseAgyDbToCanonical(
+  dbPath: string,
+  knownDeltas: KnownDelta[] = []
+): CanonicalHandoffIr {
+  const db = new Database(dbPath, { readonly: true })
+  try {
+    const meta = db
+      .prepare('SELECT trajectory_id, cascade_id FROM trajectory_meta LIMIT 1')
+      .get() as { trajectory_id?: string; cascade_id?: string } | undefined
+    const steps = db
+      .prepare('SELECT idx, step_type, step_payload FROM steps ORDER BY idx ASC')
+      .all() as { idx: number; step_type: number; step_payload: Uint8Array }[]
+
+    const turns: CanonicalTurn[] = []
+    for (const row of steps) {
+      let role: 'user' | 'assistant'
+      let rawText = ''
+      let reasoning: string | null = null
+      if (Number(row.step_type) === AGY_STEP_TYPE.user) {
+        role = 'user'
+        rawText = decodeAgyUserPayload(row.step_payload).text
+      } else if (Number(row.step_type) === AGY_STEP_TYPE.assistant) {
+        role = 'assistant'
+        const decoded = decodeAgyAssistantPayload(row.step_payload)
+        rawText = decoded.text
+        reasoning = decoded.thinking
+      } else {
+        continue
+      }
+
+      const textLines: string[] = []
+      const toolCalls: CanonicalToolCall[] = []
+      const attachments: CanonicalAttachment[] = []
+      for (const line of rawText.split('\n')) {
+        if (line.startsWith(`${AGY_REPLAY_TOOL_PREFIX} `)) {
+          toolCalls.push(
+            JSON.parse(line.slice(AGY_REPLAY_TOOL_PREFIX.length + 1)) as CanonicalToolCall
+          )
+        } else if (line.startsWith(`${AGY_REPLAY_ATTACHMENT_PREFIX} `)) {
+          attachments.push(
+            JSON.parse(line.slice(AGY_REPLAY_ATTACHMENT_PREFIX.length + 1)) as CanonicalAttachment
+          )
+        } else {
+          textLines.push(line)
+        }
+      }
+
+      turns.push({
+        index: turns.length,
+        role,
+        text: textLines.join('\n'),
+        reasoning,
+        toolCalls,
+        attachments
+      })
+    }
+
+    return {
+      schema: HANDOFF_IR_SCHEMA,
+      source: {
+        provider: 'agy',
+        sessionId: meta?.cascade_id ?? meta?.trajectory_id ?? 'unknown',
+        format: 'agy-sqlite-protobuf'
+      },
+      turns,
+      knownDeltas
+    }
+  } finally {
+    db.close()
+  }
+}
+
+/** Parses a Codex 0.130.x–0.169.x paginated rollout JSONL back into `orca.handoff.parity-ir/1`. */
+export function parseCodexRolloutToCanonical(
+  jsonl: string,
+  knownDeltas: KnownDelta[] = []
+): CanonicalHandoffIr {
+  type Row = {
+    type: string
+    ordinal?: number
+    metadata?: { history_sequence?: number }
+    payload?: Record<string, unknown>
+  }
+  const rows = jsonl
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
+    .map((line) => JSON.parse(line) as Row)
+
+  const sessionMeta = rows.find((r) => r.type === 'session_meta')?.payload ?? {}
+  const turns: CanonicalTurn[] = []
+  let expectedSeq = 1
+  for (const row of rows) {
+    if (row.type !== 'response_item') {
+      continue
+    }
+    if (row.metadata?.history_sequence !== expectedSeq) {
+      throw new Error(
+        `codex rollout history_sequence mismatch: expected ${expectedSeq}, got ${String(row.metadata?.history_sequence)}`
+      )
+    }
+    expectedSeq += 1
+    const payload = row.payload ?? {}
+    if (payload.type !== 'message') {
+      continue
+    }
+    const role =
+      payload.role === 'user' ? 'user' : payload.role === 'assistant' ? 'assistant' : null
+    if (!role) {
+      continue
+    }
+    const content = Array.isArray(payload.content) ? payload.content : []
+    const rawText = (content as { text?: string }[])
+      .map((c) => (typeof c.text === 'string' ? c.text : ''))
+      .join('\n')
+
+    const textLines: string[] = []
+    const toolCalls: CanonicalToolCall[] = []
+    const attachments: CanonicalAttachment[] = []
+    for (const line of rawText.split('\n')) {
+      if (line.startsWith(`${CODEX_REPLAY_TOOL_PREFIX} `)) {
+        toolCalls.push(
+          JSON.parse(line.slice(CODEX_REPLAY_TOOL_PREFIX.length + 1)) as CanonicalToolCall
+        )
+      } else if (line.startsWith(`${CODEX_REPLAY_ATTACHMENT_PREFIX} `)) {
+        attachments.push(
+          JSON.parse(line.slice(CODEX_REPLAY_ATTACHMENT_PREFIX.length + 1)) as CanonicalAttachment
+        )
+      } else {
+        textLines.push(line)
+      }
+    }
+
+    turns.push({
+      index: turns.length,
+      role,
+      text: textLines.join('\n'),
+      reasoning: null,
+      toolCalls,
+      attachments
+    })
+  }
+
+  return {
+    schema: HANDOFF_IR_SCHEMA,
+    source: {
+      provider: 'codex',
+      sessionId: String(sessionMeta.id ?? 'unknown'),
+      format:
+        sessionMeta.history_mode === CODEX_HISTORY_MODE
+          ? 'codex-paginated-rollout'
+          : `codex-${String(sessionMeta.history_mode ?? 'unknown')}`
     },
     turns,
     knownDeltas

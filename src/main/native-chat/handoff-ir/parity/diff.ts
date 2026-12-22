@@ -1,5 +1,7 @@
+import { createHash } from 'node:crypto'
+import { existsSync, readFileSync } from 'node:fs'
 import { verifyAttachmentOnDisk } from '../attachments'
-import { extractSentinels, type CanonicalHandoffIr, type KnownDelta } from '../canonical-ir'
+import { extractSentinels, type CanonicalHandoffIr, type CanonicalToolCall, type KnownDelta } from '../canonical-ir'
 
 export type ParityGateResult = {
   gate: string
@@ -19,6 +21,9 @@ export type ParityDiffReport = {
   userTextMatchRate: number
   assistantTextMatchRate: number
   toolMatchRate: number
+  toolInputShaMatchRate: number
+  toolOutputShaMatchRate: number
+  toolPayloadShaMatches: number
   sourceTools: number
   targetTools: number
   attachmentIntegrityRate: number
@@ -28,6 +33,17 @@ export type ParityDiffReport = {
   silentDropCount: number
   silentDrops: string[]
   gates: ParityGateResult[]
+}
+
+function sha256Utf8(value: string): string {
+  return createHash('sha256').update(value, 'utf8').digest('hex')
+}
+
+function resolveFullToolOutput(tool: CanonicalToolCall): string {
+  if (tool.spillPath && existsSync(tool.spillPath)) {
+    return readFileSync(tool.spillPath, 'utf8')
+  }
+  return tool.output
 }
 
 function normalizeText(value: string): string {
@@ -139,10 +155,13 @@ export function diffCanonicalIr(
   const userTextMatchRate = userTotal === 0 ? 1 : userMatched / userTotal
   const assistantTextMatchRate = assistantTotal === 0 ? 1 : assistantScoreSum / assistantTotal
 
-  // Gate 4: Tool count / order / name / isError match
+  // Gate 4: Tool count / order / name / isError match + full input/output SHA-256 parity
   const sTools = source.turns.flatMap((turn) => turn.toolCalls)
   const tTools = target.turns.flatMap((turn) => turn.toolCalls)
   let toolMatched = 0
+  let toolInputShaMatched = 0
+  let toolOutputShaMatched = 0
+  let toolPayloadShaMatches = 0
   for (let i = 0; i < sTools.length; i += 1) {
     const sTool = sTools[i]
     const tTool = tTools[i]
@@ -153,8 +172,39 @@ export function diffCanonicalIr(
         `tool_mismatch_${i}: expected(${sTool.name}, err=${sTool.isError}) got(${tTool?.name ?? 'MISSING'}, err=${tTool?.isError ?? 'MISSING'})`
       )
     }
+    if (!tTool) {
+      silentDrops.push(`tool_payload_missing_${i}:${sTool.name}`)
+      continue
+    }
+    const sInHash = sha256Utf8(sTool.input)
+    const tInHash = sha256Utf8(tTool.input)
+    const sOutFull = resolveFullToolOutput(sTool)
+    const tOutFull = resolveFullToolOutput(tTool)
+    const sOutHash = sha256Utf8(sOutFull)
+    const tOutHash = sha256Utf8(tOutFull)
+    const inOk = sInHash === tInHash
+    const outOk = sOutHash === tOutHash
+    if (inOk) {
+      toolInputShaMatched += 1
+    } else {
+      silentDrops.push(
+        `tool_input_sha_mismatch_${i}:${sTool.name}:expected=${sInHash.slice(0, 12)},got=${tInHash.slice(0, 12)}`
+      )
+    }
+    if (outOk) {
+      toolOutputShaMatched += 1
+    } else {
+      silentDrops.push(
+        `tool_output_sha_mismatch_${i}:${sTool.name}:expected=${sOutHash.slice(0, 12)},got=${tOutHash.slice(0, 12)}`
+      )
+    }
+    if (inOk && outOk) {
+      toolPayloadShaMatches += 1
+    }
   }
   const toolMatchRate = sTools.length === 0 ? 1 : toolMatched / sTools.length
+  const toolInputShaMatchRate = sTools.length === 0 ? 1 : toolInputShaMatched / sTools.length
+  const toolOutputShaMatchRate = sTools.length === 0 ? 1 : toolOutputShaMatched / sTools.length
 
   // Gate 5: Attachment disk existence + SHA-256 verification
   const sVerifiedAtts = source.turns.flatMap((t) =>
@@ -215,6 +265,11 @@ export function diffCanonicalIr(
       detail: `${toolMatched}/${sTools.length} (targetCount=${tTools.length})`
     },
     {
+      gate: 'tool_payload_sha256',
+      passed: tTools.length === sTools.length && toolPayloadShaMatches === sTools.length,
+      detail: `both=${toolPayloadShaMatches}/${sTools.length} input=${(toolInputShaMatchRate * 100).toFixed(1)}% output=${(toolOutputShaMatchRate * 100).toFixed(1)}%`
+    },
+    {
       gate: 'attachment_integrity',
       passed: attachmentIntegrityRate === 1 && !hasOmittedImagePlaceholder,
       detail: `${attVerified}/${sVerifiedAtts.length} (${(attachmentIntegrityRate * 100).toFixed(1)}%)`
@@ -238,6 +293,9 @@ export function diffCanonicalIr(
     userTextMatchRate,
     assistantTextMatchRate,
     toolMatchRate,
+    toolInputShaMatchRate,
+    toolOutputShaMatchRate,
+    toolPayloadShaMatches,
     sourceTools: sTools.length,
     targetTools: tTools.length,
     attachmentIntegrityRate,

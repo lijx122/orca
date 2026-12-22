@@ -32,11 +32,13 @@ import {
   withStoppedHistory
 } from '../../../../shared/agent-session/lifecycle/stopping/agent-session-stopped-history'
 import {
+  buildStructuredAgentSessionProviderHandoffIr,
   buildStructuredAgentSessionProviderHandoffText,
   hasProviderHandoffBeenConsumed
 } from '../operations/structured-agent-session-provider-handoff'
+import { agentSessionAccountHomePath } from '../../../../shared/agent-session/lifecycle/accounts/agent-session-account-home'
 import { resolveOrcaHandoffMode } from '../../handoff-ir/mode'
-import { getHandoffWriter } from '../../handoff-ir/writers/registry'
+import { resolveProviderHandoffForMode } from '../../handoff-ir/runtime-bridge'
 import { structuredAgentSessionRideAlong } from '../structured-agent-session-ride-along'
 import {
   markStructuredAgentSessionInputUnadmitted,
@@ -108,22 +110,43 @@ export async function beginSubmissionHandover(
       needsHandoff = false
     }
     providerHandoffPending = needsHandoff
-    if (needsHandoff && resolveOrcaHandoffMode() === 'ir-native' && rec?.providerHandoff) {
-      const targetProvider = rec.providerHandoff.toProvider
-      const writer = getHandoffWriter(targetProvider)
-      if (!writer?.capability.nativeWritable) {
-        console.info(
-          `[handoff-ir] falling back to ir-prompt for target '${targetProvider}': no Phase 2 native writer`
-        )
-      }
+    if (!needsHandoff) {
+      providerHandoffText = null
+      return
     }
-    providerHandoffText = needsHandoff
-      ? await buildStructuredAgentSessionProviderHandoffText(
-          ctx.journal,
-          clientMessageId,
-          ctx.fence
-        )
-      : null
+    const handoffMode = resolveOrcaHandoffMode()
+    if (handoffMode === 'ir-native' && rec?.providerHandoff) {
+      const resolved = await resolveProviderHandoffForMode({
+        mode: handoffMode,
+        targetProvider: rec.providerHandoff.toProvider,
+        targetHome: agentSessionAccountHomePath(rec.accountHome),
+        cwd: rec.launchDirectory ?? process.cwd(),
+        buildIr: async () =>
+          (
+            await buildStructuredAgentSessionProviderHandoffIr(
+              ctx.journal,
+              clientMessageId,
+              ctx.fence
+            )
+          )?.ir ?? null,
+        buildPrompt: () =>
+          buildStructuredAgentSessionProviderHandoffText(
+            ctx.journal,
+            clientMessageId,
+            ctx.fence
+          ),
+        verify: ctx.verifyNativeProviderHandoff,
+        applyResumeHandle: ctx.applyNativeProviderHandoff,
+        requireResumeConsumer: true
+      })
+      providerHandoffText = resolved.handoffText
+      return
+    }
+    providerHandoffText = await buildStructuredAgentSessionProviderHandoffText(
+      ctx.journal,
+      clientMessageId,
+      ctx.fence
+    )
   }
   let ownsChild = stillCurrent
   let closing: UnsentSendHold['cause'] | undefined

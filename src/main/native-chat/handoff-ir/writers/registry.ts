@@ -1,6 +1,9 @@
 import type { CanonicalHandoffIr, KnownDelta } from '../canonical-ir'
+import { writeAgyNativeSession } from './agy-writer'
 import { writeClaudeNativeSession } from './claude-writer'
+import { writeCodexNativeSession } from './codex-writer'
 import { writeDshV4NativeSession } from './dsh-writer'
+import { writePiNativeSession } from './pi-writer'
 
 export type NativeWriteResult = {
   provider: string
@@ -16,13 +19,15 @@ export type NativeWriteContext = {
   cwd: string
   sessionId?: string
   now?: number
+  cliVersion?: string
+  initStateDbIfMissing?: boolean
 }
 
 export type HandoffWriterCapability = {
   provider: string
   nativeWritable: boolean
   structuredToolEvents: boolean
-  reasoning: 'preserve' | 'lossy'
+  reasoning: 'preserve' | 'lossy' | 'dropped'
   textToolReplay: boolean
   phase: 2 | 3
   reason?: string
@@ -50,32 +55,29 @@ export const HANDOFF_WRITER_CAPABILITIES: Readonly<Record<string, HandoffWriterC
     textToolReplay: true,
     phase: 2
   },
-  codex: {
-    provider: 'codex',
-    nativeWritable: false,
-    structuredToolEvents: false,
-    reasoning: 'lossy',
-    textToolReplay: true,
-    phase: 3,
-    reason: 'Phase 3 pending: requires rollout format gate + isolated app-server resume/read probe'
-  },
-  agy: {
-    provider: 'agy',
-    nativeWritable: false,
-    structuredToolEvents: false,
-    reasoning: 'lossy',
-    textToolReplay: true,
-    phase: 3,
-    reason: 'Phase 3 pending: requires sanitized template DB + isolated ACP session/load probe'
-  },
   pi: {
     provider: 'pi',
-    nativeWritable: false,
+    nativeWritable: true,
     structuredToolEvents: true,
     reasoning: 'preserve',
     textToolReplay: false,
-    phase: 3,
-    reason: 'Phase 3 pending: requires v3 JSONL tree writer + isolated pi --mode rpc probe'
+    phase: 3
+  },
+  agy: {
+    provider: 'agy',
+    nativeWritable: true,
+    structuredToolEvents: false,
+    reasoning: 'preserve',
+    textToolReplay: true,
+    phase: 3
+  },
+  codex: {
+    provider: 'codex',
+    nativeWritable: true,
+    structuredToolEvents: false,
+    reasoning: 'dropped',
+    textToolReplay: true,
+    phase: 3
   }
 }
 
@@ -92,6 +94,27 @@ const DEFAULT_WRITERS: ReadonlyMap<string, HandoffNativeWriter> = new Map([
     {
       capability: HANDOFF_WRITER_CAPABILITIES.claude,
       write: (ctx) => writeClaudeNativeSession(ctx)
+    }
+  ],
+  [
+    'pi',
+    {
+      capability: HANDOFF_WRITER_CAPABILITIES.pi,
+      write: (ctx) => writePiNativeSession(ctx)
+    }
+  ],
+  [
+    'agy',
+    {
+      capability: HANDOFF_WRITER_CAPABILITIES.agy,
+      write: (ctx) => writeAgyNativeSession(ctx)
+    }
+  ],
+  [
+    'codex',
+    {
+      capability: HANDOFF_WRITER_CAPABILITIES.codex,
+      write: (ctx) => writeCodexNativeSession(ctx)
     }
   ]
 ])

@@ -5,6 +5,7 @@ param(
   [string]$Bind = '127.0.0.1',
   [string]$WebClientRoot = (Join-Path $PSScriptRoot '..\out\web'),
   [string]$OrcadEntry = '',
+  [string]$HandoffMode = '',
   [switch]$DryRun
 )
 
@@ -65,7 +66,9 @@ Remove-Item Env:ORCA_CODEX_HOME -ErrorAction SilentlyContinue
 $env:ORCA_USER_DATA_PATH = $isolatedPaths.ORCA_USER_DATA
 
 $webRootFull = [System.IO.Path]::GetFullPath($WebClientRoot)
-if (-not $env:ORCA_HANDOFF_MODE) {
+if ($HandoffMode) {
+  $env:ORCA_HANDOFF_MODE = $HandoffMode
+} elseif (-not $env:ORCA_HANDOFF_MODE) {
   $env:ORCA_HANDOFF_MODE = 'ir-native'
 }
 
