@@ -170,7 +170,8 @@ function readJournalDomainContinuationContext(
       )
     }
   }
-  if (boundary?.excludeStatus) {
+  const fullExport = boundary?.fullExport === true
+  if (!fullExport && boundary?.excludeStatus) {
     const handoff = readHandoffContinuation(db, target, clear, boundary)
     return {
       cursor,
@@ -179,9 +180,13 @@ function readJournalDomainContinuationContext(
     }
   }
   const budget =
-    boundary?.maxReplyBytes !== undefined ? { remainingBytes: boundary.maxReplyBytes } : undefined
+    !fullExport && boundary?.maxReplyBytes !== undefined
+      ? { remainingBytes: boundary.maxReplyBytes }
+      : undefined
   const scanBudget =
-    boundary?.maxScanRows !== undefined ? { remainingRows: boundary.maxScanRows } : undefined
+    !fullExport && boundary?.maxScanRows !== undefined
+      ? { remainingRows: boundary.maxScanRows }
+      : undefined
   let truncated = false
   for (let after: SqliteBindings = []; ;) {
     const page = readJournalDomainContinuationItemsPage(

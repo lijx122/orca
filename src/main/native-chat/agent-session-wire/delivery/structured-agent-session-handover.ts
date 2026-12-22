@@ -35,6 +35,8 @@ import {
   buildStructuredAgentSessionProviderHandoffText,
   hasProviderHandoffBeenConsumed
 } from '../operations/structured-agent-session-provider-handoff'
+import { resolveOrcaHandoffMode } from '../../handoff-ir/mode'
+import { getHandoffWriter } from '../../handoff-ir/writers/registry'
 import { structuredAgentSessionRideAlong } from '../structured-agent-session-ride-along'
 import {
   markStructuredAgentSessionInputUnadmitted,
@@ -106,6 +108,15 @@ export async function beginSubmissionHandover(
       needsHandoff = false
     }
     providerHandoffPending = needsHandoff
+    if (needsHandoff && resolveOrcaHandoffMode() === 'ir-native' && rec?.providerHandoff) {
+      const targetProvider = rec.providerHandoff.toProvider
+      const writer = getHandoffWriter(targetProvider)
+      if (!writer?.capability.nativeWritable) {
+        console.info(
+          `[handoff-ir] falling back to ir-prompt for target '${targetProvider}': no Phase 2 native writer`
+        )
+      }
+    }
     providerHandoffText = needsHandoff
       ? await buildStructuredAgentSessionProviderHandoffText(
           ctx.journal,

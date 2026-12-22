@@ -1,0 +1,57 @@
+name: Fork Handoff IR CI
+
+on:
+  push:
+    branches:
+      - feat/handoff-ir
+    paths:
+      - '.github/workflows/fork-handoff-ci.yml'
+      - 'scripts/run-isolated-web.ps1'
+      - 'src/main/native-chat/handoff-ir/**'
+      - 'src/main/native-chat/agent-session-journal/journal-reads.ts'
+      - 'src/main/native-chat/agent-session-journal/journal-sql-continuation-context.ts'
+      - 'src/main/native-chat/agent-session-wire/operations/structured-agent-session-provider-handoff.ts'
+      - 'src/main/native-chat/agent-session-wire/delivery/structured-agent-session-handover.ts'
+  workflow_dispatch:
+    inputs:
+      build_web:
+        description: Build standalone web client (out/web) without Electron or native packaging
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-handoff-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  handoff-ir-tests:
+    name: Handoff IR & Parity Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/install-node-dependencies
+        with:
+          native-runtime: node
+          cache-electron-package: 'false'
+
+      - name: Build workspace packages
+        run: pnpm run build:packages
+
+      - name: Run targeted handoff, continuation, and parity tests
+        run: >-
+          pnpm exec vitest run --config config/vitest.config.ts
+          src/main/native-chat/agent-session-wire/operations/structured-agent-session-provider-handoff.test.ts
+          src/main/native-chat/agent-session-journal/journal-sql-continuation-context.test.ts
+          src/shared/native-chat/transcript/agent-session-handoff-state.test.ts
+          src/main/native-chat/handoff-ir/parity/handoff-parity.test.ts
+
+      - name: Build standalone web client (smoke)
+        if: github.event_name != 'workflow_dispatch' || inputs.build_web
+        run: pnpm run build:web

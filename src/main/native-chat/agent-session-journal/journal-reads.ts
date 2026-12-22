@@ -106,6 +106,8 @@ export type JournalContinuationBoundary = {
   excludeStatus?: true
   /** Hard upper bound on rows scanned from `journal_items_visible_position` when filtering excluded rows. */
   maxScanRows?: number
+  /** Opt-in lossless full-history export bypassing byte/row caps and reasoning filters (handoff-ir). */
+  fullExport?: true
 }
 
 export type JournalContinuationExcerpt = Pick<
