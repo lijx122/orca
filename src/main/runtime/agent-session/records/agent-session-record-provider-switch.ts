@@ -7,8 +7,11 @@ import {
 import type { AgentSessionRecord } from '../../../../shared/agent-session/lifecycle/agent-session-record'
 import {
   decodePersistedAgentSessionProviderHandleChain,
+  isAgentSessionProviderHandleLink,
+  type AgentSessionProviderHandleLink,
   type StructuredAgentId
 } from '../../../../shared/agent-session/lifecycle/provider-handles/agent-session-provider-handle'
+import { agentSessionProviderHandleBelongsTo } from '../../../../shared/agent-session/lifecycle/provider-handles/agent-session-provider-handle-encoding'
 import {
   stagedTargetSelectionsEqual,
   type AgentSessionHarnessSwitchRow,
@@ -23,6 +26,8 @@ export type AgentSessionProviderSwitchCommit = {
   options?: Record<string, string>
   permissionMode?: string
   handoff?: AgentSessionProviderHandoff
+  /** Pre-materialized native handle adopted during `ir-native` harness switch before target adapter starts. */
+  adoptedHandleLink?: AgentSessionProviderHandleLink
   /** The transcript divider this switch owes; absent when the chat had no history. */
   divider?: AgentSessionHarnessSwitchRow
   /** Restore the original provider's native handle chain when switching back before sending. */
@@ -134,12 +139,20 @@ export function commitAgentSessionProviderSwitch(
     afterFence: nextFence,
     clearedAt: commit.now
   }
+  const adoptedChain =
+    commit.adoptedHandleLink &&
+    isAgentSessionProviderHandleLink(commit.adoptedHandleLink) &&
+    commit.adoptedHandleLink.origin === 'adopted' &&
+    commit.adoptedHandleLink.mintedAtFence === nextFence &&
+    agentSessionProviderHandleBelongsTo(commit.adoptedHandleLink.handle, commit.provider)
+      ? [commit.adoptedHandleLink]
+      : []
   return {
     ...kept,
     providerSwitchedAtFence: nextFence,
     provider: commit.provider,
     accountHome: commit.accountHome,
-    providerHandleChain: [],
+    providerHandleChain: adoptedChain,
     providerContextBoundary: nextBoundary,
     lease: nextLease,
     ...(cleanOptions ? { options: cleanOptions } : {}),

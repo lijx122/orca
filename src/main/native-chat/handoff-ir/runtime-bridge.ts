@@ -1,3 +1,7 @@
+import { randomUUID } from 'node:crypto'
+import { existsSync, statSync } from 'node:fs'
+import type { AgentSessionProviderHandleLink } from '../../../shared/agent-session/lifecycle/provider-handles/agent-session-provider-handle'
+import { isAgentSessionProviderHandleLink } from '../../../shared/agent-session/lifecycle/provider-handles/agent-session-provider-handle'
 import type { CanonicalHandoffIr, KnownDelta } from './canonical-ir'
 import { resolveOrcaHandoffMode, type OrcaHandoffMode } from './mode'
 import {
@@ -5,6 +9,65 @@ import {
   materializeNativeHandoff,
   type NativeWriteResult
 } from './writers/registry'
+
+const DEFAULT_HANDLE_TRANSPORTS: Readonly<Record<string, string>> = {
+  claude: 'claude-sdk',
+  codex: 'codex-app-server',
+  pi: 'jsonl-rpc',
+  agy: 'acp',
+  antigravity: 'acp',
+  dsh: 'dsh'
+}
+
+/** Lightweight local verification hook: confirms the materialized session artifact exists and is non-empty without requiring live account credentials. */
+export function defaultVerifyNativeProviderHandoff(result: {
+  provider: string
+  sessionId: string
+  filePath: string
+}): boolean {
+  try {
+    return (
+      typeof result.sessionId === 'string' &&
+      result.sessionId.trim().length > 0 &&
+      existsSync(result.filePath) &&
+      statSync(result.filePath).size > 0
+    )
+  } catch {
+    return false
+  }
+}
+
+export function resolveHandoffHandleTransport(
+  agent: string,
+  declaredTransport?: string
+): string | null {
+  if (declaredTransport && declaredTransport.trim().length > 0) {
+    return declaredTransport.trim()
+  }
+  return DEFAULT_HANDLE_TRANSPORTS[agent.trim().toLowerCase()] ?? null
+}
+
+/** Builds a validated `adopted` handle link so the target adapter resumes the materialized session on next start. */
+export function createProviderSwitchHandleLink(args: {
+  agent: string
+  transport: string
+  nativeSessionId: string
+  fence: number
+  now: number
+}): AgentSessionProviderHandleLink | null {
+  const link: AgentSessionProviderHandleLink = {
+    linkId: `handoff_${randomUUID().replaceAll('-', '')}`,
+    handle: {
+      transport: args.transport,
+      agent: args.agent,
+      nativeId: args.nativeSessionId
+    },
+    origin: 'adopted',
+    mintedAtFence: args.fence,
+    observedAt: args.now
+  }
+  return isAgentSessionProviderHandleLink(link) ? link : null
+}
 
 export type NativeHandoffResumeHandle = {
   agent: string
@@ -118,7 +181,7 @@ export async function resolveProviderHandoffForMode(
       cwd: args.cwd,
       ...(args.initStateDbIfMissing ? { initStateDbIfMissing: true } : {})
     },
-    verify: args.verify
+    verify: args.verify ?? defaultVerifyNativeProviderHandoff
   })
 
   if (outcome.route !== 'native') {
@@ -126,7 +189,7 @@ export async function resolveProviderHandoffForMode(
   }
 
   const handle: NativeHandoffResumeHandle = {
-    agent: outcome.result.provider,
+    agent: args.targetProvider,
     nativeSessionId: outcome.result.sessionId,
     filePath: outcome.result.filePath,
     knownDeltas: outcome.result.knownDeltas,

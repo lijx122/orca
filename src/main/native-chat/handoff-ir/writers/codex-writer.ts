@@ -33,22 +33,22 @@ CREATE TABLE IF NOT EXISTS threads (
   title text NOT NULL,
   sandbox_policy text NOT NULL,
   approval_mode text NOT NULL,
-  tokens_used integer DEFAULT 0,
-  has_user_event integer DEFAULT 1,
-  archived integer DEFAULT 0,
-  cli_version text,
-  first_user_message text,
-  memory_mode text,
+  tokens_used integer NOT NULL DEFAULT 0,
+  has_user_event integer NOT NULL DEFAULT 0,
+  archived integer NOT NULL DEFAULT 0,
+  cli_version text NOT NULL DEFAULT '',
+  first_user_message text NOT NULL DEFAULT '',
+  memory_mode text NOT NULL DEFAULT 'enabled',
   model text,
   reasoning_effort text,
   created_at_ms integer,
   updated_at_ms integer,
   thread_source text,
-  preview text,
-  recency_at integer,
-  recency_at_ms integer,
-  history_mode text,
-  is_pinned integer DEFAULT 0,
+  preview text NOT NULL DEFAULT '',
+  recency_at integer NOT NULL DEFAULT 0,
+  recency_at_ms integer NOT NULL DEFAULT 0,
+  history_mode text NOT NULL DEFAULT 'legacy',
+  is_pinned integer NOT NULL DEFAULT 0,
   originator text
 );
 `
@@ -580,8 +580,13 @@ export async function verifyCodexThreadViaRpcOrder(
 
 /**
  * Writes a brand-new Codex 0.130.x–0.169.x `history_mode: paginated` rollout JSONL
- * and inserts a matching row into `state_5.sqlite` `threads` when present (or when
- * `initStateDbIfMissing` is enabled in isolated test homes).
+ * and inserts a matching row into `state_5.sqlite` `threads` when present.
+ * Never creates a bare `state_5.sqlite` in production: Codex 0.169.1 runs sqlx
+ * migrations (`_sqlx_migrations`, 62 migrations) on startup and fails migration 1
+ * (`table threads already exists`) if an unmigrated DB already holds `threads`.
+ * When `state_5.sqlite` is absent, Codex 0.169.1 migrates cleanly on first start
+ * and backfills the rollout row automatically during `thread/resume`.
+ * `initStateDbIfMissing` is strictly for isolated unit tests with no Codex binary.
  * Reasoning is honestly recorded as `{ category: 'reasoning', detail: 'dropped' }`.
  */
 export function writeCodexNativeSession(

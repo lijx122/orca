@@ -54,6 +54,18 @@ export type StructuredAgentSessionDeliveryLoopDeps = {
   ) => Promise<'ready' | 'stop' | 'continue'>
   /** Clears pending provider handoff after the new harness accepts a turn. */
   clearProviderHandoff?: (sessionId: string) => Promise<void>
+  /** Optional probe verifying a materialized native handoff session before binding resume. */
+  verifyNativeProviderHandoff?: (result: {
+    provider: string
+    sessionId: string
+    filePath: string
+  }) => boolean | Promise<boolean>
+  /** Optional hook binding a materialized native handoff session handle to the target adapter resume. */
+  applyNativeProviderHandoff?: (handle: {
+    agent: string
+    nativeSessionId: string
+    filePath: string
+  }) => boolean | void | Promise<boolean | void>
   onMessageAdmitted?: (message: AdmittedMessage) => void
   immediatePermission?: (sessionId: string) => AgentChatPermissionChoice | null
   stopPermissionTransitionChild?: (

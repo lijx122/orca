@@ -119,8 +119,17 @@ const DEFAULT_WRITERS: ReadonlyMap<string, HandoffNativeWriter> = new Map([
   ]
 ])
 
+const PROVIDER_ALIASES: Readonly<Record<string, string>> = {
+  antigravity: 'agy'
+}
+
+export function normalizeHandoffWriterProvider(provider: string): string {
+  const lower = provider.trim().toLowerCase()
+  return PROVIDER_ALIASES[lower] ?? lower
+}
+
 export function getHandoffWriter(provider: string): HandoffNativeWriter | null {
-  return DEFAULT_WRITERS.get(provider) ?? null
+  return DEFAULT_WRITERS.get(normalizeHandoffWriterProvider(provider)) ?? null
 }
 
 export type MaterializeHandoffOutcome =

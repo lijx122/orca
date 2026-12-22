@@ -19,8 +19,20 @@ import { readHostStructuredAgentSessionWork } from '../observations/structured-a
 import { structuredAgentSessionChildHasOpenWork } from '../termination/structured-agent-session-idle-sweep'
 import type { StructuredAgentSessionMutationContext } from './structured-agent-session-mutation-context'
 import * as switchRecord from '../../../runtime/agent-session/records/agent-session-record-provider-switch'
+import { agentSessionAccountHomePath } from '../../../../shared/agent-session/lifecycle/accounts/agent-session-account-home'
+import { nextAgentSessionFence } from '../../../../shared/agent-session/lifecycle/leases/agent-session-next-fence'
+import type { AgentSessionProviderHandleLink } from '../../../../shared/agent-session/lifecycle/provider-handles/agent-session-provider-handle'
+import { resolveOrcaHandoffMode } from '../../handoff-ir/mode'
+import {
+  createProviderSwitchHandleLink,
+  defaultVerifyNativeProviderHandoff,
+  resolveHandoffHandleTransport,
+  resolveProviderHandoffForMode,
+  type NativeHandoffResumeHandle
+} from '../../handoff-ir/runtime-bridge'
 import {
   buildProviderSwitchHandoff,
+  buildStructuredAgentSessionProviderHandoffIr,
   hasConversationHistorySinceClear,
   resolveSwitchModelDisplayLabel,
   writeOwedProviderSwitchDivider
@@ -180,7 +192,7 @@ export async function commitProviderSwitchOnRecord(
     target.accountHome
   )
   const switchBoundaryOperationId = `switch:${now}:${target.provider}`
-  const handoff =
+  let handoff =
     hasHistory && !restorePrevious
       ? buildProviderSwitchHandoff({
           record,
@@ -191,6 +203,62 @@ export async function commitProviderSwitchOnRecord(
           now
         })
       : undefined
+  let adoptedHandleLink: AgentSessionProviderHandleLink | undefined
+  let nativeHandle: NativeHandoffResumeHandle | undefined
+  if (handoff && resolveOrcaHandoffMode() === 'ir-native') {
+    const nextFence = nextAgentSessionFence(record.lease)
+    const transport = resolveHandoffHandleTransport(
+      target.provider,
+      context.deps.agents.definition(target.provider)?.handleTransport
+    )
+    const resolved = await resolveProviderHandoffForMode({
+      mode: 'ir-native',
+      targetProvider: target.provider,
+      targetHome: agentSessionAccountHomePath(target.accountHome),
+      cwd: record.launchDirectory ?? process.cwd(),
+      buildIr: async () =>
+        (
+          await buildStructuredAgentSessionProviderHandoffIr(
+            session.journal,
+            target.clientMessageId ?? '',
+            record.lease.runtimeFence
+          )
+        )?.ir ?? null,
+      buildPrompt: async () => null,
+      verify: context.deps.verifyNativeProviderHandoff ?? defaultVerifyNativeProviderHandoff,
+      applyResumeHandle: async (handle) => {
+        if (!transport) {
+          return false
+        }
+        const link = createProviderSwitchHandleLink({
+          agent: target.provider,
+          transport,
+          nativeSessionId: handle.nativeSessionId,
+          fence: nextFence,
+          now
+        })
+        if (!link) {
+          return false
+        }
+        if (context.deps.applyNativeProviderHandoff) {
+          const accepted = await context.deps.applyNativeProviderHandoff(handle)
+          if (accepted === false) {
+            return false
+          }
+        }
+        adoptedHandleLink = link
+        nativeHandle = handle
+        return true
+      }
+    })
+    if (resolved.route === 'ir-native' && adoptedHandleLink) {
+      // Target adapter will resume the materialized native handle directly; suppress prompt excerpt injection.
+      handoff = undefined
+    } else {
+      adoptedHandleLink = undefined
+      nativeHandle = undefined
+    }
+  }
   const fromModel = record.options?.model
   const model = target.options?.model
   const label = (agent: StructuredAgentId, m?: string) => {
@@ -212,6 +280,7 @@ export async function commitProviderSwitchOnRecord(
           options: target.options,
           permissionMode: target.permissionMode,
           handoff,
+          ...(adoptedHandleLink ? { adoptedHandleLink } : {}),
           ...(hasHistory
             ? {
                 divider: {
@@ -231,8 +300,12 @@ export async function commitProviderSwitchOnRecord(
       },
       providerSwitchPermissionCheck(context.deps, sessionId, record, target)
     )
-    .catch(retrySupersededProviderSwitch)
+    .catch((error: unknown) => {
+      nativeHandle?.cleanup()
+      return retrySupersededProviderSwitch(error)
+    })
   if (!updated) {
+    nativeHandle?.cleanup()
     return null
   }
   const providerChanged = record.provider !== target.provider

@@ -16,6 +16,7 @@ import type {
   StructuredAgentSessionHostSession,
   StructuredAgentSessionProviderChild
 } from '../host/structured-agent-session-host-types'
+import { defaultVerifyNativeProviderHandoff } from '../../handoff-ir/runtime-bridge'
 import {
   beginSubmissionHandover,
   type StructuredAgentSessionPendingHandover
@@ -91,6 +92,11 @@ export async function beginStructuredAgentSessionInputHandover(
       turnContext: deps.turnContext,
       ...(deps.clearProviderHandoff
         ? { clearProviderHandoff: () => deps.clearProviderHandoff!(sessionId) }
+        : {}),
+      verifyNativeProviderHandoff:
+        deps.verifyNativeProviderHandoff ?? defaultVerifyNativeProviderHandoff,
+      ...(deps.applyNativeProviderHandoff
+        ? { applyNativeProviderHandoff: deps.applyNativeProviderHandoff }
         : {}),
       ...(deps.onMessageAdmitted ? { onMessageAdmitted: deps.onMessageAdmitted } : {}),
       ...(deps.captureTurnBaseline

@@ -143,6 +143,12 @@ export function createStructuredAgentSessionConversationDelivery(input: {
     childOnOtherAccount: (id) => structuredAgentSessionChildOnOtherAccount(deps, sessions, id),
     switchForSubmission: switchHooks.switchForSubmission,
     clearProviderHandoff,
+    ...(deps.verifyNativeProviderHandoff
+      ? { verifyNativeProviderHandoff: deps.verifyNativeProviderHandoff }
+      : {}),
+    ...(deps.applyNativeProviderHandoff
+      ? { applyNativeProviderHandoff: deps.applyNativeProviderHandoff }
+      : {}),
     ...(deps.onMessageAdmitted ? { onMessageAdmitted: deps.onMessageAdmitted } : {}),
     immediatePermission: (sessionId) => {
       const record = deps.store.getRecord(sessionId)

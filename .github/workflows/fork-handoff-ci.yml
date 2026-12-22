@@ -12,11 +12,20 @@ on:
       - 'src/main/native-chat/agent-session-journal/journal-sql-continuation-context.ts'
       - 'src/main/native-chat/agent-session-wire/host/structured-agent-session-host-types.ts'
       - 'src/main/native-chat/agent-session-wire/operations/structured-agent-session-provider-handoff.ts'
+      - 'src/main/native-chat/agent-session-wire/operations/structured-agent-session-provider-switch-commit.ts'
       - 'src/main/native-chat/agent-session-wire/delivery/structured-agent-session-handover.ts'
+      - 'src/main/native-chat/agent-session-wire/delivery/structured-agent-session-input-handover.ts'
+      - 'src/main/native-chat/agent-session-wire/delivery/structured-agent-session-host-delivery.ts'
+      - 'src/main/native-chat/agent-session-wire/delivery/structured-agent-session-delivery-loop-deps.ts'
+      - 'src/main/runtime/agent-session/records/agent-session-record-provider-switch.ts'
   workflow_dispatch:
     inputs:
       build_web:
         description: Build standalone web client (out/web) without Electron or native packaging
+        type: boolean
+        default: true
+      build_orcad:
+        description: Build lightweight Linux x64 orcad JS server bundle (no Rust/Electron)
         type: boolean
         default: true
 
@@ -65,4 +74,39 @@ jobs:
         with:
           name: orca-fork-web-client
           path: out/web
+          retention-days: 7
+
+  build-orcad:
+    name: Build Linux x64 orcad JS Bundle (No Rust/Electron)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    if: github.event_name != 'workflow_dispatch' || inputs.build_orcad
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/install-node-dependencies
+        with:
+          native-runtime: node
+          cache-electron-package: 'false'
+
+      - name: Build workspace packages
+        run: pnpm run build:packages
+
+      - name: Bundle orcad JS server + workers (esbuild, no Rust)
+        run: |
+          mkdir -p out/orcad
+          node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON -e "import { buildOrcadNodeJavaScript } from './config/scripts/orcad-distribution/server-bundle/orcad-node-javascript.mjs'; await buildOrcadNodeJavaScript('out/orcad');"
+
+      - name: Smoke load-check orcad server & structured provider
+        run: |
+          node out/orcad/orcad.js --orcad-smoke-load-check
+          node out/orcad/orcad.js --orcad-structured-provider-load-check
+
+      - name: Upload orcad Linux x64 JS bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: orca-fork-orcad-linux-x64
+          path: out/orcad
           retention-days: 7

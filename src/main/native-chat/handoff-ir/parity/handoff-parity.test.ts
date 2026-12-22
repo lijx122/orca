@@ -1,4 +1,4 @@
-import { mkdtempSync, existsSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, existsSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -256,6 +256,106 @@ describe('handoff-ir parity & safety suite', () => {
       expect(row?.history_mode).toBe('paginated')
     } finally {
       codexDb.close()
+    }
+
+    // Regression (real Codex 0.169.1 smoke finding): default mode MUST NOT create an unmigrated
+    // state_5.sqlite without _sqlx_migrations, otherwise Codex 0.169.1 crashes on migration 1.
+    const freshCodexHome = join(root, 'fresh-codex-rollout-only')
+    const freshCodexOutcome = await materializeNativeHandoff({
+      targetProvider: 'codex',
+      context: {
+        ir: sourceIr,
+        targetHome: freshCodexHome,
+        cwd: root,
+        now: 1_700_000_001_000
+      }
+    })
+    expect(freshCodexOutcome.route).toBe('native')
+    if (freshCodexOutcome.route !== 'native') {
+      throw new Error('expected native rollout-only codex outcome')
+    }
+    expect(existsSync(freshCodexOutcome.result.filePath)).toBe(true)
+    expect(existsSync(join(freshCodexHome, CODEX_STATE_DB))).toBe(false)
+
+    // Regression (real Codex 0.169.1 schema): pre-migrated state_5.sqlite with NOT NULL columns
+    // and _sqlx_migrations accepts the row cleanly and cleanup() deletes only the inserted row.
+    const migratedCodexHome = join(root, 'migrated-codex-home')
+    mkdirSync(migratedCodexHome, { recursive: true })
+    const migratedDbPath = join(migratedCodexHome, CODEX_STATE_DB)
+    const migratedDb = new Database(migratedDbPath)
+    migratedDb.exec(`
+      CREATE TABLE _sqlx_migrations (version INTEGER PRIMARY KEY, description TEXT NOT NULL);
+      INSERT INTO _sqlx_migrations (version, description) VALUES (1, 'init');
+      CREATE TABLE threads (
+        id TEXT PRIMARY KEY,
+        rollout_path TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        source TEXT NOT NULL,
+        model_provider TEXT NOT NULL,
+        cwd TEXT NOT NULL,
+        title TEXT NOT NULL,
+        sandbox_policy TEXT NOT NULL,
+        approval_mode TEXT NOT NULL,
+        tokens_used INTEGER NOT NULL DEFAULT 0,
+        has_user_event INTEGER NOT NULL DEFAULT 0,
+        archived INTEGER NOT NULL DEFAULT 0,
+        cli_version TEXT NOT NULL DEFAULT '',
+        first_user_message TEXT NOT NULL DEFAULT '',
+        memory_mode TEXT NOT NULL DEFAULT 'enabled',
+        model TEXT,
+        reasoning_effort TEXT,
+        created_at_ms INTEGER,
+        updated_at_ms INTEGER,
+        thread_source TEXT,
+        preview TEXT NOT NULL DEFAULT '',
+        recency_at INTEGER NOT NULL DEFAULT 0,
+        recency_at_ms INTEGER NOT NULL DEFAULT 0,
+        history_mode TEXT NOT NULL DEFAULT 'legacy',
+        is_pinned INTEGER NOT NULL DEFAULT 0,
+        originator TEXT
+      );
+    `)
+    migratedDb.close()
+    const migratedOutcome = await materializeNativeHandoff({
+      targetProvider: 'codex',
+      context: {
+        ir: sourceIr,
+        targetHome: migratedCodexHome,
+        cwd: root,
+        now: 1_700_000_002_000
+      }
+    })
+    expect(migratedOutcome.route).toBe('native')
+    if (migratedOutcome.route !== 'native') {
+      throw new Error('expected native migrated codex outcome')
+    }
+    const migratedRead = new Database(migratedDbPath, { readonly: true })
+    try {
+      const row = migratedRead
+        .prepare('SELECT id, cli_version, history_mode, originator FROM threads WHERE id = ?')
+        .get(migratedOutcome.result.sessionId) as
+        | { id: string; cli_version: string; history_mode: string; originator: string }
+        | undefined
+      expect(row).toEqual({
+        id: migratedOutcome.result.sessionId,
+        cli_version: '0.169.1',
+        history_mode: 'paginated',
+        originator: 'orca-handoff'
+      })
+    } finally {
+      migratedRead.close()
+    }
+    migratedOutcome.result.cleanup()
+    expect(existsSync(migratedOutcome.result.filePath)).toBe(false)
+    const afterCleanup = new Database(migratedDbPath, { readonly: true })
+    try {
+      const count = afterCleanup
+        .prepare('SELECT COUNT(*) AS c FROM threads WHERE id = ?')
+        .get(migratedOutcome.result.sessionId) as { c: number }
+      expect(count.c).toBe(0)
+    } finally {
+      afterCleanup.close()
     }
 
     // Emit machine-readable 7-row parity summary table for CI log verification.

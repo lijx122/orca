@@ -288,6 +288,18 @@ export type StructuredAgentSessionHostDeps = {
   onIdleProviderDeath?: (death: failures.StructuredAgentSessionIdleDeath) => void
   /** A person's close ended a running provider; must not throw. */
   onUserClosedProvider?: (closed: { sessionId: string; fence: number }) => void
+  /** Optional hook overriding native handoff verification before binding a materialized session handle. */
+  verifyNativeProviderHandoff?: (result: {
+    provider: string
+    sessionId: string
+    filePath: string
+  }) => boolean | Promise<boolean>
+  /** Optional hook invoked when a native handoff handle is bound to the target adapter resume. */
+  applyNativeProviderHandoff?: (handle: {
+    agent: string
+    nativeSessionId: string
+    filePath: string
+  }) => boolean | void | Promise<boolean | void>
   /** A chat's provider switched on disk; failures are caught and logged so switching never breaks. */
   onProviderSwitched?: ProviderSwitchedHook
   /** A /clear committed in the same session. Never awaited: bot writes can wait on work that closes chats. */
