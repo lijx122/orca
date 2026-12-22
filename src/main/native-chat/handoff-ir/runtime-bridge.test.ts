@@ -2,6 +2,20 @@ import { existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import {
+  AGENT_JOURNAL_THREAD_SCOPE,
+  type AgentJournalMessageItem,
+  type AgentJournalSubmission
+} from '../../../shared/agent-session/journal/agent-session-journal-types'
+import {
+  agentSessionLeaseFixture,
+  agentSessionRecordFixture
+} from '../../../shared/agent-session/lifecycle/records/agent-session-record.test-fixture'
+import {
+  closeTestAgentSessionDatabase,
+  openTestAgentSessionDatabase
+} from '../../runtime/agent-session/records/agent-session-record-store-test-harness'
+import { AgentSessionJournal } from '../agent-session-journal/journal-store'
 import { buildCanonicalIrFromMessages } from './canonical-ir'
 import { buildGoldenFixture } from './parity/golden-fixture'
 import {
@@ -118,128 +132,144 @@ describe('handoff-ir runtime bridge (ir-native seam)', () => {
     expect(resNoConsumer.handoffText).toContain('fallback-no-consumer')
   })
 
-  it('wires beginSubmissionHandover to native resume handle without duplicating excerpt text', async () => {
+  it('wires beginSubmissionHandover end-to-end with real SQLite journal to native resume handle without duplicating excerpt text', async () => {
     const fixture = buildGoldenFixture(root)
-    const priorItems = fixture.messages.map((m, idx) => ({
-      itemId: `item-${idx}`,
-      identity: { provider: 'dsh', clientMessageId: `c-${idx}` },
-      observedAt: m.timestamp,
-      sequence: idx + 1,
-      sequenceIndex: 0,
-      revision: 1,
-      ownerFence: 1,
-      body: {
-        kind: 'message' as const,
-        role: m.role,
-        blocks: m.blocks
-      }
-    }))
-
-    const dispatchedTexts: string[] = []
-    const boundHandles: { agent: string; nativeSessionId: string; filePath: string }[] = []
-    let clearedHandoff = false
+    const stateDir = join(root, 'state-db')
     const piHome = join(root, 'isolated-pi-home')
-
-    vi.stubEnv('ORCA_HANDOFF_MODE', 'ir-native')
-
-    const mockJournal = {
-      reads: {
-        itemBody: async () => ({
-          kind: 'message' as const,
-          role: 'user' as const,
-          blocks: [{ type: 'text' as const, text: 'Continue cleanly on Pi.' }]
-        }),
-        continuationContext: async () => ({
-          cursor: { epoch: '1', sequence: priorItems.length },
-          items: priorItems,
-          submissions: [],
-          continued: [],
-          truncated: false
-        }),
-        continuationExcerpts: async () => [],
-        threadGoalSource: async () => ({ goal: null, row: null })
-      },
-      prepareHandover: async () => ({ carried: null, personal: [] }),
-      resolveDispatch: async () => {}
-    }
-
-    const handoverCtx = {
-      sessionId: 'sess-ir-native-1',
-      journal: mockJournal,
-      fence: 2,
-      adapter: {
-        dispatch: async (input: { body: { blocks: { type: string; text?: string }[] } }) => {
-          dispatchedTexts.push(
-            input.body.blocks
-              .filter((b) => b.type === 'text')
-              .map((b) => b.text ?? '')
-              .join('\n')
-          )
-          return { state: 'accepted' as const }
-        }
-      },
-      agents: {},
-      failureTextContext: {},
-      record: () => ({
-        provider: 'pi',
-        accountHome: { variable: 'PI_CODING_AGENT_DIR', path: piHome },
-        launchDirectory: root,
-        providerSwitchedAtFence: 2,
-        providerHandoff: {
-          fromProvider: 'dsh',
-          toProvider: 'pi',
-          switchedAt: 2000,
-          switchBoundaryOperationId: 'sw-1',
-          contextRequired: true
-        },
-        lease: { runtimeFence: 2 }
-      }),
-      clearProviderHandoff: async () => {
-        clearedHandoff = true
-      },
-      applyNativeProviderHandoff: async (handle: {
-        agent: string
-        nativeSessionId: string
-        filePath: string
-      }) => {
-        boundHandles.push(handle)
-        return true
-      },
-      currentWork: () => undefined,
-      readWork: async () => undefined,
-      childWork: () => [],
-      childWorkOpen: async () => false,
-      now: () => 3000
-    }
-
-    const pending = await beginSubmissionHandover(
-      handoverCtx as unknown as Parameters<typeof beginSubmissionHandover>[0],
-      {
-        clientMessageId: 'msg-after-switch',
-        fence: 2,
-        submittedAt: 3000,
-        body: {
-          kind: 'message',
-          role: 'user',
-          blocks: [{ type: 'text', text: 'Continue cleanly on Pi.' }]
-        }
-      } as unknown as Parameters<typeof beginSubmissionHandover>[1],
-      () => true,
-      () => true
+    const database = await openTestAgentSessionDatabase(stateDir)
+    const baseRecord = agentSessionRecordFixture(
+      agentSessionLeaseFixture({ sessionId: 'sess-ir-native-1' })
     )
-
-    expect(pending).not.toBeNull()
-    await pending!.run(async (resolve) => {
-      await resolve()
+    const record = {
+      ...baseRecord,
+      provider: 'pi' as const,
+      accountHome: { variable: 'PI_CODING_AGENT_DIR', path: piHome },
+      launchDirectory: root,
+      providerSwitchedAtFence: 2,
+      providerHandoff: {
+        fromProvider: 'dsh' as const,
+        toProvider: 'pi' as const,
+        switchedAt: 2000,
+        switchBoundaryOperationId: 'sw-1',
+        contextRequired: true
+      },
+      lease: { ...baseRecord.lease, runtimeFence: 2 }
+    }
+    const journal = await AgentSessionJournal.open({
+      database,
+      identity: {
+        sessionId: record.sessionId,
+        workspaceId: record.location.workspaceId,
+        hostId: 'local',
+        agent: 'pi',
+        providerHandle: null
+      }
     })
 
-    expect(boundHandles).toHaveLength(1)
-    expect(boundHandles[0]!.agent).toBe('pi')
-    expect(existsSync(boundHandles[0]!.filePath)).toBe(true)
-    expect(dispatchedTexts).toHaveLength(1)
-    expect(dispatchedTexts[0]).toBe('Continue cleanly on Pi.')
-    expect(dispatchedTexts[0]).not.toContain('SENTINEL_MID_01')
-    expect(dispatchedTexts[0]).not.toContain('<<<ORCA_HANDOFF_IR_START')
-    expect(clearedHandoff).toBe(true)
+    try {
+      for (const [idx, m] of fixture.messages.entries()) {
+        if (m.role !== 'user' && m.role !== 'assistant') {
+          continue
+        }
+        await journal.appendItem(
+          { provider: 'dsh', clientMessageId: `c-${idx}` },
+          {
+            kind: 'message',
+            role: m.role,
+            blocks: m.blocks
+          } as unknown as AgentJournalMessageItem,
+          { fence: 1, turnScope: AGENT_JOURNAL_THREAD_SCOPE }
+        )
+      }
+
+      const sendBody: AgentJournalMessageItem = {
+        kind: 'message',
+        role: 'user',
+        blocks: [{ type: 'text', text: 'Continue cleanly on Pi.' }]
+      }
+      const submission: AgentJournalSubmission = {
+        clientMessageId: 'msg-after-switch',
+        fence: 2,
+        payloadFingerprint: 'fp-switch',
+        dispatchState: 'pending',
+        providerItemId: null,
+        reason: null,
+        source: { kind: 'user' },
+        submittedAt: 3000,
+        resolvedAt: null
+      }
+      await journal.appendSubmission({
+        clientMessageId: submission.clientMessageId,
+        payloadFingerprint: submission.payloadFingerprint,
+        body: sendBody,
+        fence: 2
+      })
+
+      const dispatchedTexts: string[] = []
+      const boundHandles: { agent: string; nativeSessionId: string; filePath: string }[] = []
+      let clearedHandoff = false
+
+      vi.stubEnv('ORCA_HANDOFF_MODE', 'ir-native')
+
+      const handoverCtx = {
+        sessionId: record.sessionId,
+        journal,
+        fence: 2,
+        adapter: {
+          dispatch: async (input: { body: AgentJournalMessageItem }) => {
+            dispatchedTexts.push(
+              input.body.blocks
+                .filter((b): b is { type: 'text'; text: string } => b.type === 'text')
+                .map((b) => b.text)
+                .join('\n')
+            )
+            return { state: 'accepted' as const, providerItemId: 'pi-msg-1' }
+          }
+        },
+        agents: {},
+        failureTextContext: { agentName: 'Pi', kind: 'local' },
+        record: () => record,
+        clearProviderHandoff: async () => {
+          clearedHandoff = true
+        },
+        applyNativeProviderHandoff: async (handle: {
+          agent: string
+          nativeSessionId: string
+          filePath: string
+        }) => {
+          boundHandles.push(handle)
+          return true
+        },
+        currentWork: () => ({ phase: 'idle' }),
+        readWork: async () => ({ activeTurn: null, working: false }),
+        childWork: () => ({ phase: 'idle' }),
+        childWorkOpen: () => false,
+        now: () => 3000
+      }
+
+      const pending = await beginSubmissionHandover(
+        handoverCtx as unknown as Parameters<typeof beginSubmissionHandover>[0],
+        submission,
+        () => true,
+        () => true
+      )
+
+      expect(pending).not.toBeNull()
+      await pending!.run(async (resolve) => {
+        await resolve()
+      })
+
+      expect(boundHandles).toHaveLength(1)
+      expect(boundHandles[0]!.agent).toBe('pi')
+      expect(existsSync(boundHandles[0]!.filePath)).toBe(true)
+      expect(dispatchedTexts).toHaveLength(1)
+      expect(dispatchedTexts[0]).toBe('Continue cleanly on Pi.')
+      expect(dispatchedTexts[0]).not.toContain('SENTINEL_MID_01')
+      expect(dispatchedTexts[0]).not.toContain('<<<ORCA_HANDOFF_IR_START')
+      expect(clearedHandoff).toBe(true)
+    } finally {
+      await journal.close()
+      await closeTestAgentSessionDatabase(stateDir)
+    }
   })
 })

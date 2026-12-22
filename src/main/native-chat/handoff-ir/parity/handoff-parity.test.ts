@@ -202,6 +202,16 @@ describe('handoff-ir parity & safety suite', () => {
     expect(agyParsed.turns[1].reasoning).toContain('SENTINEL_REASON_01')
     expect(agyParsed.turns[7].toolCalls[0].isError).toBe(true)
     expect(agyOutcome.result.knownDeltas.some((d) => d.category === 'tool')).toBe(true)
+    // Lock in real AGY 1.6.1 initialization contract verified via isolated ACP session/load.
+    const agyCheckDb = new Database(agyOutcome.result.filePath, { readonly: true })
+    try {
+      const uv = agyCheckDb.pragma('user_version', { simple: true })
+      const jm = agyCheckDb.pragma('journal_mode', { simple: true })
+      expect(uv).toBe(1)
+      expect(String(jm).toLowerCase()).toBe('wal')
+    } finally {
+      agyCheckDb.close()
+    }
 
     // 7. codex-writer round-trip (paginated rollout + state_5.sqlite threads row + reasoning dropped).
     const codexHome = join(root, 'fake-codex-home')

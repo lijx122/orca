@@ -19,6 +19,9 @@ export const AGY_REPLAY_TOOL_PREFIX = '[orca-replay:tool]'
 export const AGY_REPLAY_ATTACHMENT_PREFIX = '[orca-replay:attachment]'
 
 export const AGY_SCHEMA_SQL = `
+PRAGMA page_size = 32768;
+PRAGMA journal_mode = WAL;
+PRAGMA user_version = 1;
 CREATE TABLE IF NOT EXISTS trajectory_meta (
   trajectory_id text,
   cascade_id text,
