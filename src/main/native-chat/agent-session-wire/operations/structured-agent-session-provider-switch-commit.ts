@@ -5,6 +5,7 @@ import {
 } from './structured-agent-session-provider-switch-permission-check'
 // Commit an in-chat harness switch once the outgoing harness owes no work.
 
+import { isAbsolute } from 'node:path'
 import { agentJournalSubmissionKey } from '../../../../shared/agent-session/journal/agent-session-journal-item-key'
 import type { AgentJournalMessageItem } from '../../../../shared/agent-session/journal/agent-session-journal-types'
 import type { AgentSessionRecord } from '../../../../shared/agent-session/lifecycle/agent-session-record'
@@ -230,10 +231,16 @@ export async function commitProviderSwitchOnRecord(
         if (!transport) {
           return false
         }
+        // Pi's jsonl-rpc adapter resumes by absolute host session file path, not UUID.
+        const resumeNativeId =
+          target.provider === 'pi' ? handle.filePath : handle.nativeSessionId
+        if (target.provider === 'pi' && !isAbsolute(resumeNativeId)) {
+          return false
+        }
         const link = createProviderSwitchHandleLink({
           agent: target.provider,
           transport,
-          nativeSessionId: handle.nativeSessionId,
+          nativeSessionId: resumeNativeId,
           fence: nextFence,
           now
         })

@@ -3,7 +3,12 @@ import { existsSync, statSync } from 'node:fs'
 import type { AgentSessionProviderHandleLink } from '../../../shared/agent-session/lifecycle/provider-handles/agent-session-provider-handle'
 import { isAgentSessionProviderHandleLink } from '../../../shared/agent-session/lifecycle/provider-handles/agent-session-provider-handle'
 import type { CanonicalHandoffIr, KnownDelta } from './canonical-ir'
-import { resolveOrcaHandoffMode, type OrcaHandoffMode } from './mode'
+import {
+  resolveHandoffPathMapper,
+  resolveHandoffTargetHome,
+  resolveOrcaHandoffMode,
+  type OrcaHandoffMode
+} from './mode'
 import {
   getHandoffWriter,
   materializeNativeHandoff,
@@ -156,7 +161,8 @@ export async function resolveProviderHandoffForMode(
     )
   }
 
-  if (!args.targetHome || args.targetHome.trim().length === 0) {
+  const effectiveTargetHome = resolveHandoffTargetHome(args.targetProvider, args.targetHome)
+  if (!effectiveTargetHome || effectiveTargetHome.trim().length === 0) {
     return fallback(`target account home unavailable for provider '${args.targetProvider}'`)
   }
 
@@ -173,13 +179,15 @@ export async function resolveProviderHandoffForMode(
     return { route: 'none', handoffText: null }
   }
 
+  const targetPathForMetadata = resolveHandoffPathMapper()
   const outcome = await materializeNativeHandoff({
     targetProvider: args.targetProvider,
     context: {
       ir,
-      targetHome: args.targetHome,
+      targetHome: effectiveTargetHome,
       cwd: args.cwd,
-      ...(args.initStateDbIfMissing ? { initStateDbIfMissing: true } : {})
+      ...(args.initStateDbIfMissing ? { initStateDbIfMissing: true } : {}),
+      ...(targetPathForMetadata ? { targetPathForMetadata } : {})
     },
     verify: args.verify ?? defaultVerifyNativeProviderHandoff
   })

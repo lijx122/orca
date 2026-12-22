@@ -3,6 +3,7 @@
 
 import { lstat } from 'node:fs/promises'
 import { join } from 'node:path'
+import { runProcess } from '@orca/process-host'
 import { credentialFileHasContent } from '../credentials/integration-credential-file'
 import {
   isKeyringFallbackActiveAt,
@@ -162,6 +163,35 @@ export async function keepAgySessionKeyringFallback(
   return probe.locked && probe.modifiedAtMs !== null && probe.modifiedAtMs + 1000 <= marker.mtimeMs
 }
 
+async function hasWindowsCredentialViaWslInterop(
+  slot: AntigravityCredentialSlot,
+  signal?: AbortSignal
+): Promise<AgyCredentialPresence> {
+  const { target } = windowsCredentialTargetForSlot(slot)
+  try {
+    const result = await runProcess({
+      program: 'cmdkey.exe',
+      args: ['/list'],
+      timeoutMs: 3_000,
+      maxOutputBytes: 128 * 1024,
+      signal
+    })
+    if (result.timedOut || result.signal || result.code !== 0) {
+      return 'locked'
+    }
+    const lowerTarget = target.toLowerCase()
+    const present = result.stdout
+      .split(/\r?\n/)
+      .some((line) => {
+        const lower = line.toLowerCase()
+        return lower.includes('target=') && lower.includes(lowerTarget)
+      })
+    return present ? 'present' : 'absent'
+  } catch {
+    return 'locked'
+  }
+}
+
 export async function agyCredentialPresence(
   homePath: string,
   options: AgyCredentialPresenceOptions = {}
@@ -182,6 +212,17 @@ export async function agyCredentialPresence(
           Object.entries(envInput).map(([key, value]) => [key.toUpperCase(), value])
         )
       : envInput
+  if (process.platform === 'linux' && envInput.ORCA_ANTIGRAVITY_WIN32_KEYRING === '1') {
+    const winSlot = await resolveActiveAntigravitySlot({
+      userHome: homePath,
+      keyringBypassed: false,
+      env
+    })
+    const effectiveSlot = winSlot === 'unreadable' ? 'legacy' : winSlot
+    const presence = await hasWindowsCredentialViaWslInterop(effectiveSlot, signal)
+    options.onSlot?.(effectiveSlot, false)
+    return presence
+  }
   const keyringBypassed = await antigravityUsesFileStoreAsync(env)
   const slot = await resolveActiveAntigravitySlot({ userHome: homePath, keyringBypassed, env })
   if (slot === 'unreadable') {

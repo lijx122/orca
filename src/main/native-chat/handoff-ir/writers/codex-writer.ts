@@ -456,10 +456,15 @@ function insertThreadRowIfAvailable(opts: {
   cliVersion: string
   title: string
   initStateDbIfMissing: boolean
-}): { inserted: boolean; dbPath: string } {
+  mapPath?: (hostPath: string) => string
+}): { inserted: boolean; dbPath: string; storedRolloutPath: string } {
+  const storedRolloutPath = opts.mapPath
+    ? opts.mapPath(opts.rolloutPath)
+    : codexVerbatimPath(opts.rolloutPath)
+  const storedCwd = opts.mapPath ? opts.mapPath(opts.cwd) : codexVerbatimPath(opts.cwd)
   if (!existsSync(opts.dbPath)) {
     if (!opts.initStateDbIfMissing) {
-      return { inserted: false, dbPath: opts.dbPath }
+      return { inserted: false, dbPath: opts.dbPath, storedRolloutPath }
     }
     mkdirSync(dirname(opts.dbPath), { recursive: true })
   }
@@ -472,17 +477,17 @@ function insertThreadRowIfAvailable(opts: {
       (db.prepare('PRAGMA table_info(threads)').all() as { name: string }[]).map((c) => c.name)
     )
     if (REQUIRED_THREAD_COLUMNS.some((col) => !cols.has(col))) {
-      return { inserted: false, dbPath: opts.dbPath }
+      return { inserted: false, dbPath: opts.dbPath, storedRolloutPath }
     }
     const seconds = Math.floor(opts.nowMs / 1000)
     const values: Record<string, string | number | null> = {
       id: opts.threadId,
-      rollout_path: codexVerbatimPath(opts.rolloutPath),
+      rollout_path: storedRolloutPath,
       created_at: seconds,
       updated_at: seconds,
       source: 'cli',
       model_provider: 'openai',
-      cwd: codexVerbatimPath(opts.cwd),
+      cwd: storedCwd,
       title: opts.title,
       sandbox_policy: JSON.stringify({ type: 'read-only' }),
       approval_mode: 'never',
@@ -513,13 +518,13 @@ function insertThreadRowIfAvailable(opts: {
         `INSERT INTO threads (${names.join(', ')}) VALUES (${names.map(() => '?').join(', ')}) ON CONFLICT(id) DO NOTHING`
       )
       .run(...names.map((name) => values[name]))
-    return { inserted: Number(info.changes ?? 0) > 0, dbPath: opts.dbPath }
+    return { inserted: Number(info.changes ?? 0) > 0, dbPath: opts.dbPath, storedRolloutPath }
   } finally {
     db.close()
   }
 }
 
-function removeThreadRow(dbPath: string, threadId: string, rolloutPath: string): void {
+function removeThreadRow(dbPath: string, threadId: string, storedRolloutPath: string): void {
   if (!existsSync(dbPath)) {
     return
   }
@@ -533,7 +538,7 @@ function removeThreadRow(dbPath: string, threadId: string, rolloutPath: string):
     }
     db.prepare('DELETE FROM threads WHERE id = ? AND rollout_path = ?').run(
       threadId,
-      codexVerbatimPath(rolloutPath)
+      storedRolloutPath
     )
   } finally {
     db.close()
@@ -607,9 +612,11 @@ export function writeCodexNativeSession(
     throw new Error(`Refusing to overwrite existing Codex rollout file: ${filePath}`)
   }
 
+  const mapPath = ctx.targetPathForMetadata
+  const metaCwd = mapPath ? mapPath(ctx.cwd) : ctx.cwd
   const { rows, knownDeltas, title } = buildCodexRolloutRows(ctx.ir, {
     threadId,
-    cwd: ctx.cwd,
+    cwd: metaCwd,
     cliVersion,
     now
   })
@@ -619,6 +626,7 @@ export function writeCodexNativeSession(
 
   const dbPath = join(resolve(ctx.targetHome), CODEX_STATE_DB)
   let rowInserted = false
+  let storedRolloutPath = mapPath ? mapPath(filePath) : codexVerbatimPath(filePath)
   try {
     const dbRes = insertThreadRowIfAvailable({
       dbPath,
@@ -628,9 +636,11 @@ export function writeCodexNativeSession(
       nowMs: now,
       cliVersion,
       title,
-      initStateDbIfMissing: ctx.initStateDbIfMissing === true
+      initStateDbIfMissing: ctx.initStateDbIfMissing === true,
+      mapPath
     })
     rowInserted = dbRes.inserted
+    storedRolloutPath = dbRes.storedRolloutPath
   } catch (error) {
     rmSync(filePath, { force: true })
     throw error
@@ -644,7 +654,7 @@ export function writeCodexNativeSession(
     cleanup: () => {
       if (rowInserted) {
         try {
-          removeThreadRow(dbPath, threadId, filePath)
+          removeThreadRow(dbPath, threadId, storedRolloutPath)
         } catch {
           // Best-effort DB cleanup only.
         }

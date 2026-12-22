@@ -18,6 +18,7 @@ on:
       - 'src/main/native-chat/agent-session-wire/delivery/structured-agent-session-host-delivery.ts'
       - 'src/main/native-chat/agent-session-wire/delivery/structured-agent-session-delivery-loop-deps.ts'
       - 'src/main/runtime/agent-session/records/agent-session-record-provider-switch.ts'
+      - 'src/main/antigravity/agy-credential-presence.ts'
   workflow_dispatch:
     inputs:
       build_web:

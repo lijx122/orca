@@ -21,6 +21,8 @@ export type NativeWriteContext = {
   now?: number
   cliVersion?: string
   initStateDbIfMissing?: boolean
+  /** Optional path translator for metadata written into cross-OS session files/DB rows (e.g. WSL2 -> Windows). */
+  targetPathForMetadata?: (hostPath: string) => string
 }
 
 export type HandoffWriterCapability = {

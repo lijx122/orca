@@ -1,6 +1,6 @@
-import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   AGENT_JOURNAL_THREAD_SCOPE,
@@ -17,11 +17,13 @@ import {
 } from '../../runtime/agent-session/records/agent-session-record-store-test-harness'
 import { AgentSessionJournal } from '../agent-session-journal/journal-store'
 import { buildCanonicalIrFromMessages } from './canonical-ir'
+import { resolveHandoffPathMapper, resolveHandoffTargetHome } from './mode'
 import { buildGoldenFixture } from './parity/golden-fixture'
 import {
   resolveProviderHandoffForMode,
   type NativeHandoffResumeHandle
 } from './runtime-bridge'
+import { writeCodexNativeSession } from './writers/codex-writer'
 import { beginSubmissionHandover } from '../agent-session-wire/delivery/structured-agent-session-handover'
 import { commitProviderSwitchOnRecord } from '../agent-session-wire/operations/structured-agent-session-provider-switch-commit'
 import { applyAgentSessionProviderSwitchCommand } from '../../runtime/agent-session/records/agent-session-record-provider-switch'
@@ -414,7 +416,12 @@ describe('handoff-ir runtime bridge (ir-native seam)', () => {
         expect(head.handle.transport).toBe(entry.transport)
         expect(boundByHook).toHaveLength(1)
         expect(boundByHook[0]!.agent).toBe(entry.target)
-        expect(boundByHook[0]!.nativeSessionId).toBe(head.handle.nativeId)
+        if (entry.target === 'pi') {
+          expect(isAbsolute(head.handle.nativeId)).toBe(true)
+          expect(head.handle.nativeId).toBe(boundByHook[0]!.filePath)
+        } else {
+          expect(head.handle.nativeId).toBe(boundByHook[0]!.nativeSessionId)
+        }
         expect(existsSync(boundByHook[0]!.filePath)).toBe(true)
         // Codex rollout-only safety: never creates an unmigrated state_5.sqlite without _sqlx_migrations
         if (entry.target === 'codex') {
@@ -598,5 +605,83 @@ describe('handoff-ir runtime bridge (ir-native seam)', () => {
       await journal.close()
       await closeTestAgentSessionDatabase(stateDir)
     }
+  })
+
+  it('resolves per-provider target home overrides and WSL2-to-Windows metadata path mapping', () => {
+    expect(
+      resolveHandoffTargetHome('codex', '/sandbox/codex', {
+        ORCA_HANDOFF_CODEX_HOME: '/mnt/c/Users/l/.codex'
+      })
+    ).toBe('/mnt/c/Users/l/.codex')
+    expect(
+      resolveHandoffTargetHome('pi', '/sandbox/pi', {
+        ORCA_HANDOFF_PI_DIR: '/mnt/c/Users/l/.pi/agent'
+      })
+    ).toBe('/mnt/c/Users/l/.pi/agent')
+    expect(resolveHandoffTargetHome('antigravity', '/sandbox/gemini', {})).toBe('/sandbox/gemini')
+    expect(
+      resolveHandoffTargetHome('antigravity', '/sandbox/gemini', {
+        ORCA_HANDOFF_GEMINI_DIR: '/mnt/c/Users/l/.gemini'
+      })
+    ).toBe('/mnt/c/Users/l/.gemini')
+
+    expect(resolveHandoffPathMapper({}, 'linux')).toBeUndefined()
+    expect(
+      resolveHandoffPathMapper({ ORCA_HANDOFF_TARGET_PLATFORM: 'win32' }, 'win32')
+    ).toBeUndefined()
+    const mapWin = resolveHandoffPathMapper(
+      { ORCA_HANDOFF_TARGET_PLATFORM: 'win32', ORCA_HANDOFF_WSL_DISTRO: 'Ubuntu' },
+      'linux'
+    )
+    expect(mapWin).toBeDefined()
+    expect(mapWin!('/mnt/c/Users/l/.codex/sessions/a.jsonl')).toBe(
+      'C:\\Users\\l\\.codex\\sessions\\a.jsonl'
+    )
+    expect(mapWin!('/var/tmp/orca-fork-sb/user-data/bots/test')).toBe(
+      '\\\\wsl.localhost\\Ubuntu\\var\\tmp\\orca-fork-sb\\user-data\\bots\\test'
+    )
+    expect(mapWin!('C:\\already\\win')).toBe('C:\\already\\win')
+  })
+
+  it('writes Windows-formatted metadata paths into codex rollout and state_5.sqlite when targetPathForMetadata is set', () => {
+    const codexHome = join(root, 'codex-win-meta')
+    const ir = buildCanonicalIrFromMessages(
+      [
+        { role: 'user', blocks: [{ type: 'text', text: 'hello' }] },
+        { role: 'assistant', blocks: [{ type: 'text', text: 'world' }] }
+      ],
+      { sourceProvider: 'claude', sessionId: 'src-meta', sourceFormat: 'test' }
+    )
+    const mapPath = (p: string) =>
+      p.startsWith(codexHome)
+        ? `C:\\Users\\l\\.codex${p.slice(codexHome.length).replace(/\//g, '\\')}`
+        : `\\\\wsl.localhost\\Ubuntu${p.replace(/\//g, '\\')}`
+    const written = writeCodexNativeSession({
+      ir,
+      targetHome: codexHome,
+      cwd: '/var/tmp/orca-fork-sb/user-data/bots/test',
+      initStateDbIfMissing: true,
+      targetPathForMetadata: mapPath
+    })
+    try {
+      const lines = readFileSync(written.filePath, 'utf8')
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line) as { type: string; payload: Record<string, unknown> })
+      const meta = lines.find((l) => l.type === 'session_meta')!
+      expect(meta.payload.cwd).toBe(
+        '\\\\wsl.localhost\\Ubuntu\\var\\tmp\\orca-fork-sb\\user-data\\bots\\test'
+      )
+      expect(meta.payload.runtime_workspace_roots).toEqual([
+        '\\\\wsl.localhost\\Ubuntu\\var\\tmp\\orca-fork-sb\\user-data\\bots\\test'
+      ])
+      const turnCtx = lines.find((l) => l.type === 'turn_context')!
+      expect(turnCtx.payload.cwd).toBe(
+        '\\\\wsl.localhost\\Ubuntu\\var\\tmp\\orca-fork-sb\\user-data\\bots\\test'
+      )
+    } finally {
+      written.cleanup()
+    }
+    expect(existsSync(written.filePath)).toBe(false)
   })
 })
